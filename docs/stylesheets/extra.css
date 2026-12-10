@@ -1,0 +1,181 @@
+/* Clarity-inspired theme (VMware Clarity Design System palette & feel).
+   Light: dark slate header, Clarity blue actions, light grey surfaces.
+   Dark: Clarity dark-theme greys. */
+:root {
+  --clr-header: #1b2a32;
+  --clr-header-hover: #485a64;
+  --clr-action: #0072a3;
+  --clr-action-hover: #00567a;
+  --clr-green: #60b515;
+  font-family: "Metropolis", "Clarity City", -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: var(--clr-header);
+  --md-primary-fg-color--light: var(--clr-header-hover);
+  --md-primary-fg-color--dark: #14212a;
+  --md-primary-bg-color: #ffffff;
+  --md-accent-fg-color: var(--clr-action);
+  --md-accent-fg-color--transparent: rgba(0, 114, 163, 0.1);
+  --md-default-fg-color: #565656;
+  --md-default-fg-color--light: #666666;
+  --md-default-fg-color--lighter: #acbac3;
+  --md-default-fg-color--lightest: #d8e3e9;
+  --md-default-bg-color: #ffffff;
+  --md-typeset-color: #565656;
+  --md-typeset-a-color: var(--clr-action);
+  --md-code-bg-color: #f1f1f1;
+  --md-code-fg-color: #21333b;
+  --md-footer-bg-color: var(--clr-header);
+  --md-footer-bg-color--dark: #14212a;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-hue: 200;
+  --md-primary-fg-color: #14212a;
+  --md-primary-fg-color--light: #324f61;
+  --md-primary-fg-color--dark: #0e1a21;
+  --md-accent-fg-color: #49afd9;
+  --md-accent-fg-color--transparent: rgba(73, 175, 217, 0.1);
+  --md-default-bg-color: #1b2a32;
+  --md-default-fg-color: #acbac3;
+  --md-default-fg-color--light: #acbac3;
+  --md-default-fg-color--lighter: #5f7a89;
+  --md-default-fg-color--lightest: #324f61;
+  --md-typeset-color: #e9ecef;
+  --md-typeset-a-color: #49afd9;
+  --md-code-bg-color: #21333b;
+  --md-code-fg-color: #e9ecef;
+  --md-footer-bg-color: #14212a;
+  --md-footer-bg-color--dark: #0e1a21;
+}
+
+/* Header: flat, Clarity-style */
+.md-header,
+.md-tabs {
+  background-color: var(--md-primary-fg-color);
+  box-shadow: none;
+}
+.md-tabs__link--active,
+.md-tabs__link:hover {
+  color: #ffffff;
+  opacity: 1;
+}
+.md-tabs__link--active {
+  box-shadow: inset 0 -3px 0 var(--clr-green);
+}
+
+/* Headings: Clarity uses darker, lighter-weight headings */
+.md-typeset h1,
+.md-typeset h2,
+.md-typeset h3 {
+  color: #21333b;
+  font-weight: 200;
+  letter-spacing: normal;
+}
+[data-md-color-scheme="slate"] .md-typeset h1,
+[data-md-color-scheme="slate"] .md-typeset h2,
+[data-md-color-scheme="slate"] .md-typeset h3 {
+  color: #ffffff;
+}
+
+/* Tables: Clarity datagrid-ish */
+.md-typeset table:not([class]) {
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 0;
+  box-shadow: none;
+  font-size: 0.7rem;
+}
+.md-typeset table:not([class]) th {
+  background-color: #fafafa;
+  color: #21333b;
+  font-weight: 600;
+  border-bottom: 2px solid var(--md-default-fg-color--lightest);
+}
+[data-md-color-scheme="slate"] .md-typeset table:not([class]) th {
+  background-color: #21333b;
+  color: #ffffff;
+}
+
+/* Sidebar: light grey like the Clarity vertical nav */
+[data-md-color-scheme="default"] .md-sidebar--primary {
+  background-color: #fafafa;
+}
+.md-nav__link--active {
+  color: var(--clr-action);
+}
+
+/* Sharper corners, as in Clarity */
+.md-typeset .admonition,
+.md-typeset details,
+.md-typeset code,
+.md-search__form {
+  border-radius: 0.1rem;
+}
+
+/* Widen the page layout (Material default max-width is 61rem). */
+.md-grid {
+  max-width: 90rem;
+}
+
+/* Don't show the "Download PDF" link inside the generated PDFs. */
+@media print {
+  .pdf-download {
+    display: none;
+  }
+}
+
+/* Make the left nav look like a directory tree (desktop only). */
+@media screen and (min-width: 76.25em) {
+  /* Vertical guide line + indent for nested levels */
+  .md-nav--primary .md-nav__item > .md-nav,
+  .md-nav--secondary .md-nav {
+    margin-left: 0.4rem;
+    border-left: 1px solid var(--md-default-fg-color--lightest);
+  }
+  .md-nav--primary .md-nav__item > .md-nav .md-nav__link {
+    padding-left: 0.6rem;
+  }
+
+  /* Monochrome icons (Material Design Icons), tinted via currentColor */
+  .md-nav--primary .md-nav__item > .md-nav__link::before {
+    content: "";
+    display: inline-block;
+    vertical-align: -0.2em;
+    width: 1.1em;
+    height: 1.1em;
+    margin-right: 0.35rem;
+    background-color: currentColor;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-size: contain;
+    mask-size: contain;
+    /* file-document-outline (leaf pages) */
+    -webkit-mask-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M6,2A2,2 0 0,0 4,4V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V8L14,2H6M6,4H13V9H18V20H6V4M8,12V14H16V12H8M8,16V18H13V16H8Z'/></svg>");
+    mask-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M6,2A2,2 0 0,0 4,4V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V8L14,2H6M6,4H13V9H18V20H6V4M8,12V14H16V12H8M8,16V18H13V16H8Z'/></svg>");
+  }
+
+  /* folder-outline (closed) */
+  .md-nav--primary .md-nav__item--nested > .md-nav__link::before,
+  .md-nav--primary .md-nav__item--section > .md-nav__link::before {
+    -webkit-mask-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M20,18H4V8H20M20,6H12L10,4H4C2.89,4 2,4.89 2,6V18A2,2 0 0,0 4,20H20A2,2 0 0,0 22,18V8C22,6.89 21.1,6 20,6Z'/></svg>");
+    mask-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M20,18H4V8H20M20,6H12L10,4H4C2.89,4 2,4.89 2,6V18A2,2 0 0,0 4,20H20A2,2 0 0,0 22,18V8C22,6.89 21.1,6 20,6Z'/></svg>");
+  }
+
+  /* folder-open-outline (expanded) */
+  .md-nav--primary .md-nav__item--nested > .md-toggle:checked ~ .md-nav__link::before,
+  .md-nav--primary .md-nav__item--nested > .md-toggle:checked ~ label.md-nav__link::before {
+    -webkit-mask-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M6.1,10L4,18V8H21A2,2 0 0,0 19,6H12L10,4H4A2,2 0 0,0 2,6V18A2,2 0 0,0 4,20H19C19.9,20 20.7,19.4 20.9,18.5L23.2,10H6.1M19,18H6L7.6,12H20.6L19,18Z'/></svg>");
+    mask-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M6.1,10L4,18V8H21A2,2 0 0,0 19,6H12L10,4H4A2,2 0 0,0 2,6V18A2,2 0 0,0 4,20H19C19.9,20 20.7,19.4 20.9,18.5L23.2,10H6.1M19,18H6L7.6,12H20.6L19,18Z'/></svg>");
+  }
+
+  /* Highlight the active page */
+  .md-nav__link--active {
+    font-weight: 600;
+  }
+}
+
+/* Hide the (now empty) bottom footer bar. */
+.md-footer {
+  display: none;
+}

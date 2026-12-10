@@ -1,0 +1,17 @@
+# MkDocs/Zensical build output and aggregated staging docs
+site/
+docs/tools/
+
+# Python
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Go build artifacts
+*.exe
+*.test
+*.out
+
+# OS
+.DS_Store
