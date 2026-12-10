@@ -33,11 +33,23 @@ def tool_slugs() -> list[str]:
     )
 
 
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    """Static file handler that only logs failed (4xx/5xx) requests."""
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        pass
+
+    def log_request(self, code="-", size="-") -> None:
+        try:
+            failed = int(code) >= 400
+        except (TypeError, ValueError):
+            failed = True
+        if failed:
+            print(f"HTTP {code}: {self.requestline}", file=sys.stderr)
+
+
 def serve(directory: Path) -> http.server.ThreadingHTTPServer:
-    handler = functools.partial(
-        http.server.SimpleHTTPRequestHandler, directory=str(directory)
-    )
-    handler.log_message = lambda *a, **k: None  # type: ignore[attr-defined]
+    handler = functools.partial(QuietHandler, directory=str(directory))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
