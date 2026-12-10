@@ -1,0 +1,11 @@
+name: "Template Tool Name"
+slug: "template-tool-name"          # Must match folder name under tools/
+description: "One-line summary of what this tool solves (max 140 chars)."
+languages:                          # One or more of: python | go | powershell
+  - "python"
+category: "operations"              # Allowed: assessment | migration | operations | automation | troubleshooting
+status: "stable"                    # Allowed: experimental | beta | stable | deprecated
+version: "0.1.0"
+maintainers:
+  - "@github-username"
+min_product_version: "vDefend 4.1+" # Optional string

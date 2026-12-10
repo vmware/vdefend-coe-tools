@@ -1,0 +1,8 @@
+# Global repository & CI owners
+* @vmware/ANS-admin
+
+# Explicit CODEOWNERS ownership
+/.github/CODEOWNERS @vmware/ANS-admin
+
+# Per-tool ownership (Contributors: append your tool path below)
+# /tools/example-tool/ @your-github-handle
