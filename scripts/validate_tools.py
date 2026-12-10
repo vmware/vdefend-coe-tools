@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 import yaml
@@ -22,6 +23,7 @@ ALLOWED_CATEGORIES = {
     "troubleshooting",
 }
 ALLOWED_STATUSES = {"experimental", "beta", "stable", "deprecated"}
+HANDLE_RE = re.compile(r"^@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 REQUIRED_FIELDS = {
     "name",
     "slug",
@@ -34,7 +36,27 @@ REQUIRED_FIELDS = {
 }
 
 
-def validate_tool_dir(tool_dir: Path) -> list[str]:
+def parse_codeowners(path: Path) -> dict[str, set[str]]:
+    """Map tool slug -> lowercase owners, from `/tools/<slug>/ @owner ...` rules.
+
+    Also accepts `/tools/<slug>`, `/tools/<slug>/*` and `/tools/<slug>/**`.
+    Multiple rules for the same slug are merged.
+    """
+    owners: dict[str, set[str]] = {}
+    if not path.is_file():
+        return owners
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        pattern, *handles = line.split()
+        m = re.fullmatch(r"/?tools/([^/*\s]+)(?:/(?:\*\*?)?)?", pattern)
+        if m:
+            owners.setdefault(m.group(1), set()).update(h.lower() for h in handles)
+    return owners
+
+
+def validate_tool_dir(tool_dir: Path, codeowners: dict[str, set[str]] | None = None) -> list[str]:
     errors: list[str] = []
     slug = tool_dir.name
 
@@ -77,6 +99,27 @@ def validate_tool_dir(tool_dir: Path) -> list[str]:
         errors.append(f"[{slug}] Invalid status '{data['status']}'. Allowed: {sorted(ALLOWED_STATUSES)}")
     if not isinstance(data["maintainers"], list) or not data["maintainers"]:
         errors.append(f"[{slug}] 'maintainers' must be a non-empty list of GitHub handles")
+        return errors
+
+    maintainers = [str(m) for m in data["maintainers"]]
+    bad = [m for m in maintainers if not HANDLE_RE.match(m)]
+    if bad:
+        errors.append(
+            f"[{slug}] Invalid maintainer handle(s) {bad}. Use GitHub handles with a leading '@', e.g. '@octocat'"
+        )
+    if len({m.lower() for m in maintainers}) != len(maintainers):
+        errors.append(f"[{slug}] 'maintainers' contains duplicates")
+
+    if codeowners is not None:
+        if slug not in codeowners:
+            errors.append(f"[{slug}] No entry in .github/CODEOWNERS. Add: /tools/{slug}/ {' '.join(maintainers)}")
+        else:
+            missing_owners = [m for m in maintainers if m.lower() not in codeowners[slug]]
+            if missing_owners:
+                errors.append(
+                    f"[{slug}] Maintainer(s) {missing_owners} listed in tool.yaml but missing from "
+                    f".github/CODEOWNERS entry for /tools/{slug}/"
+                )
 
     return errors
 
@@ -86,6 +129,7 @@ def main(argv: list[str]) -> int:
     tools_root = repo_root / "tools"
 
     all_errors: list[str] = []
+    codeowners = parse_codeowners(repo_root / ".github" / "CODEOWNERS")
 
     if len(argv) > 1:
         targets = [tools_root / arg for arg in argv[1:] if arg != "_template"]
@@ -100,7 +144,7 @@ def main(argv: list[str]) -> int:
 
     for target in targets:
         if target.is_dir():
-            all_errors.extend(validate_tool_dir(target))
+            all_errors.extend(validate_tool_dir(target, codeowners))
 
     if all_errors:
         print("Validation failed:\n" + "\n".join(f"  - {e}" for e in all_errors), file=sys.stderr)

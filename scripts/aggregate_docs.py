@@ -14,8 +14,17 @@ DOCS_TOOLS_DIR = REPO_ROOT / "docs" / "tools"
 DOCS_HOME = DOCS_TOOLS_DIR / "index.md"
 
 
+def maintainer_links(handles: list[str]) -> str:
+    """Render GitHub handles (e.g. '@octocat') as profile links."""
+    links = []
+    for handle in handles:
+        user = str(handle).lstrip("@")
+        links.append(f"[@{user}](https://github.com/{user})")
+    return ", ".join(links)
+
+
 def build_metadata_header(meta: dict, slug: str) -> str:
-    maintainers = ", ".join(meta.get("maintainers", []))
+    maintainers = maintainer_links(meta.get("maintainers", []))
     min_ver = meta.get("min_product_version", "N/A")
     languages = ", ".join(f"`{lang}`" for lang in meta["languages"])
     source_url = f"https://github.com/vmware/vdefend-coe-tools/tree/main/tools/{slug}"
@@ -88,8 +97,9 @@ def main() -> None:
             for item in sorted(by_category[category], key=lambda x: x["name"].lower()):
                 link = f"[{item['name']}](./{item['slug']}/index.md)"
                 langs = ", ".join(f"`{lang}`" for lang in item["languages"])
+                maintainers = maintainer_links(item["maintainers"])
                 lines.append(
-                    f"| {link} | {item['description']} | {langs} | `{item['status']}` |"
+                    f"| {link} | {item['description']} | {langs} | {maintainers} |"
                 )
 
     DOCS_HOME.write_text("\n".join(lines) + "\n", encoding="utf-8")
