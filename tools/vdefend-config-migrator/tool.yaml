@@ -1,0 +1,11 @@
+name: "vDefend Config Migrator"
+slug: "vdefend-config-migrator"          # Must match folder name under tools/
+description: "The purpose of this script is to automate the migration of vDefend objects from one NSX instance to another."
+languages:                          # One or more of: python | go | powershell
+  - "powershell"
+category: "migration"              # Allowed: assessment | migration | operations | automation | troubleshooting
+status: "stable"                    # Allowed: experimental | beta | stable | deprecated
+version: "2.1.0"
+maintainers:
+  - "@jpolcar-broadcom"
+min_product_version: "vDefend 3.2+" # Optional string
