@@ -11,6 +11,7 @@ from __future__ import annotations
 import functools
 import http.server
 import os
+import re
 import sys
 import threading
 from pathlib import Path
@@ -77,17 +78,28 @@ def main() -> int:
         for slug in slugs:
             out = SITE_DIR / "tools" / slug / f"{slug}.pdf"
             try:
+                # Count the diagrams in the static HTML. The theme strips the
+                # 'mermaid' class from each <pre> while it lazy-loads mermaid.js,
+                # so a check like "every .mermaid is rendered" passes vacuously
+                # and the PDF captures the raw source. Wait for the expected
+                # number of rendered diagrams instead.
+                html = (SITE_DIR / "tools" / slug / "index.html").read_text(encoding="utf-8")
+                expected = len(re.findall(r'<pre class="mermaid"', html))
                 page.goto(f"{base}/tools/{slug}/", wait_until="networkidle")
-                # Wait for Mermaid diagrams (if any) to render. Material renders
-                # them into a closed shadow root, so the light DOM can't be
-                # inspected for an <svg>; instead the source text is removed
-                # and the element gains a height once the diagram is drawn.
-                page.wait_for_function(
-                    "() => [...document.querySelectorAll('.mermaid')].every("
-                    "el => el.textContent.trim() === '' "
-                    "&& el.getBoundingClientRect().height > 0)",
-                    timeout=30000,
-                )
+                if expected:
+                    # Material renders into a closed shadow root, so the light
+                    # DOM can't be inspected for an <svg>; a rendered diagram is
+                    # a <div class="mermaid"> with no text and a non-zero height.
+                    page.wait_for_function(
+                        "n => { const d = [...document.querySelectorAll('div.mermaid')]"
+                        ".filter(el => el.textContent.trim() === ''"
+                        " && el.getBoundingClientRect().height > 0);"
+                        " return d.length >= n"
+                        " && document.querySelectorAll('pre.mermaid').length === 0; }",
+                        arg=expected,
+                        timeout=30000,
+                    )
+                    print(f"  {slug}: {expected} Mermaid diagram(s) rendered")
                 page.emulate_media(media="print")
                 page.pdf(
                     path=str(out),

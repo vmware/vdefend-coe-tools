@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 import shutil
 from collections import defaultdict
 from pathlib import Path
@@ -12,6 +14,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
 DOCS_TOOLS_DIR = REPO_ROOT / "docs" / "tools"
 DOCS_HOME = DOCS_TOOLS_DIR / "index.md"
+MKDOCS_YML = REPO_ROOT / "mkdocs.yml"
+NAV_START = "# BEGIN GENERATED NAV (scripts/aggregate_docs.py)"
+NAV_END = "# END GENERATED NAV"
 
 
 def maintainer_links(handles: list[str]) -> str:
@@ -21,6 +26,49 @@ def maintainer_links(handles: list[str]) -> str:
         user = str(handle).lstrip("@")
         links.append(f"[@{user}](https://github.com/{user})")
     return ", ".join(links)
+
+
+def page_title(md_file: Path) -> str:
+    """Title for an extra doc page: its first H1, else a prettified filename."""
+    for line in md_file.read_text(encoding="utf-8").splitlines():
+        if line.startswith("# "):
+            return line[2:].strip()
+    return md_file.stem.replace("-", " ").replace("_", " ").title()
+
+
+def build_nav(tools: list[tuple[dict, str, Path]]) -> str:
+    """Render the mkdocs.yml nav block so sidebar labels use tool.yaml 'name'.
+
+    Without an explicit nav, the sidebar label is derived from the folder name
+    (title-cased), which loses custom capitalisation such as 'vDefend'.
+    """
+    lines = [NAV_START, "nav:", "  - Home: tools/index.md"]
+    for meta, slug, tool_path in sorted(tools, key=lambda t: t[0]["name"].lower()):
+        lines.append(f"  - {json.dumps(meta['name'])}:")
+        lines.append(f"      - tools/{slug}/index.md")
+        extra_docs = tool_path / "docs"
+        if extra_docs.is_dir():
+            for md in sorted(extra_docs.rglob("*.md")):
+                rel = md.relative_to(extra_docs).as_posix()
+                lines.append(
+                    f"      - {json.dumps(page_title(md))}: tools/{slug}/docs/{rel}"
+                )
+    lines.append(NAV_END)
+    return "\n".join(lines)
+
+
+def update_mkdocs_nav(nav_block: str) -> None:
+    text = MKDOCS_YML.read_text(encoding="utf-8")
+    pattern = re.compile(
+        re.escape(NAV_START) + r".*?" + re.escape(NAV_END), re.DOTALL
+    )
+    if not pattern.search(text):
+        raise SystemExit(
+            f"mkdocs.yml is missing the '{NAV_START}' / '{NAV_END}' markers"
+        )
+    MKDOCS_YML.write_text(
+        pattern.sub(lambda _: nav_block, text), encoding="utf-8"
+    )
 
 
 def build_metadata_header(meta: dict, slug: str) -> str:
@@ -52,6 +100,7 @@ def main() -> None:
     DOCS_TOOLS_DIR.mkdir(parents=True, exist_ok=True)
 
     by_category: dict[str, list[dict]] = defaultdict(list)
+    published: list[tuple[dict, str, Path]] = []
 
     for tool_path in sorted(TOOLS_DIR.iterdir()):
         if not tool_path.is_dir() or tool_path.name.startswith(("_", ".")):
@@ -78,6 +127,7 @@ def main() -> None:
             shutil.copytree(extra_docs, dest_dir / "docs", dirs_exist_ok=True)
 
         by_category[meta["category"]].append(meta)
+        published.append((meta, slug, tool_path))
 
     # Generate master catalog index page (site root redirects here)
     lines = [
@@ -103,6 +153,7 @@ def main() -> None:
                 )
 
     DOCS_HOME.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    update_mkdocs_nav(build_nav(published))
 
 
 if __name__ == "__main__":
