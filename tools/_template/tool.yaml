@@ -1,4 +1,4 @@
-name: "Template Tool Name"
+name: "Template Tool Name"          # Shown verbatim in the sidebar, catalog and page title (custom capitalisation OK)
 slug: "template-tool-name"          # Must match folder name under tools/
 description: "One-line summary of what this tool solves (max 140 chars)."
 languages:                          # One or more of: python | go | powershell
