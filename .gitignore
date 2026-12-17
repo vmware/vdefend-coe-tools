@@ -15,3 +15,10 @@ __pycache__/
 
 # OS
 .DS_Store
+
+# Ignore everything inside any directory in tools/ starting with _
+tools/_*/*
+
+# Un-ignore the _template directory and everything inside it
+!tools/_template/
+!tools/_template/**
