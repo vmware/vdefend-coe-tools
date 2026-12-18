@@ -1,0 +1,11 @@
+name: "vDefend DFW Assessment"          # Shown verbatim in the sidebar, catalog and page title (custom capitalisation OK)
+slug: "vdefend-dfw-assessment"          # Must match folder name under tools/
+description: "Assess and analyze VMware NSX vDefend DFW deployments to identify optimization opportunities, compliance issues, and configuration insights."
+languages:                          # One or more of: python | go | powershell
+  - "python"
+category: "assessment"              # Allowed: assessment | migration | operations | automation | troubleshooting
+status: "stable"                    # Allowed: experimental | beta | stable | deprecated
+version: "1.1.0"
+maintainers:
+  - "@dcoghlan-broadcom"
+  - "@jpolcar-broadcom"

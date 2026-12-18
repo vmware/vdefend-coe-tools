@@ -4,9 +4,20 @@ docs/tools/
 
 # Python
 __pycache__/
+*.pyc
 .venv/
+venv/
 .pytest_cache/
 .ruff_cache/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/
 
 # Go build artifacts
 *.exe
@@ -22,3 +33,12 @@ tools/_*/*
 # Un-ignore the _template directory and everything inside it
 !tools/_template/
 !tools/_template/**
+
+# Runtime output from tools (may contain credentials or sensitive config data)
+# vdefend-dfw-assessment
+Artifacts_*/
+input_ssh_spec_*.csv
+DFW_Assessment_Extract_*.xlsx
+DFW_RuleStats_Extract_*.xlsx
+vDefend_LM_Assessment_Report_*.html
+vDefend_GM_Assessment_Report_*.html
