@@ -11,3 +11,4 @@
 /tools/vdefend-config-migrator/ @jpolcar-broadcom
 /tools/vdefend-dfw-assessment/ @dcoghlan-broadcom @jpolcar-broadcom
 /tools/vdefend-dfw-to-redirect/ @jpolcar-broadcom
+/tools/vdefend-effective-rule-report/ @jpolcar-broadcom

@@ -44,3 +44,6 @@ vDefend_LM_Assessment_Report_*.html
 vDefend_GM_Assessment_Report_*.html
 # vdefend-dfw-to-redirect
 migrator.log
+# vDefend-Effective-Rule-Report
+tools/vDefend-Effective-Rule-Report/Reports/
+vDefendReport-*
