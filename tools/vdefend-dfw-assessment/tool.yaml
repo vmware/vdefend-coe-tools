@@ -5,7 +5,7 @@ languages:                          # One or more of: python | go | powershell
   - "python"
 category: "assessment"              # Allowed: assessment | migration | operations | automation | troubleshooting
 status: "stable"                    # Allowed: experimental | beta | stable | deprecated
-version: "1.1.0"
+version: "1.2.0"
 maintainers:
   - "@dcoghlan-broadcom"
   - "@jpolcar-broadcom"

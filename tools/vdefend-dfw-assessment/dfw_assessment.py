@@ -23,7 +23,7 @@ print(pyfiglet.figlet_format("DFW Assessment", width=180))
 # Block for Argparse and subcommands for migrate and cleanup
 parser = argparse.ArgumentParser(description="vDefend DFW Assessment", add_help=True)
 parser.add_argument("-v", "--version", action="version",
-                    version="vDefend DFW Assessment v1.1.0")
+                    version="vDefend DFW Assessment v1.2.0")
 subparsers = parser.add_subparsers(
     title='Valid Subcommands', help="Available Subcommands")
 parser_group_export = subparsers.add_parser(
@@ -45,6 +45,10 @@ parser_rulestats_export.add_argument("-p", "--password", action="store", type=st
                                      metavar="PASSWORD", dest="password", required=False, help="User Password")
 parser_rulestats_export.add_argument("-i", "--nsx_manager_ip", action="store", type=str,
                                      metavar="NSX_MANAGER_IP/FQDN", dest="nsx_manager_ip", required=True, help="NSX Manager IP or FQDN")
+parser_rulestats_export.add_argument("--auto-accept-host-keys", action="store_true",
+                                     dest="auto_accept_host_keys", default=False,
+                                     help="Automatically accept unknown SSH host keys of ESXi hosts. INSECURE (susceptible to man-in-the-middle attacks); "
+                                          "only use on trusted networks. By default only hosts already in known_hosts are trusted")
 parser_rulestats_export.set_defaults(which="get_rulestats")
 parser_assess_export = subparsers.add_parser(
     "assess_dfw", help='Assess Exported DFW configuration (export -h for help)')
@@ -611,7 +615,8 @@ if getattr(args, "which") == "get_rulestats":
             f"./Artifacts_rulestats_{getattr(args, 'nsx_manager_ip')}")
     os.makedirs(f"./Artifacts_rulestats_{getattr(args, 'nsx_manager_ip')}")
     # Initialize Rulestats object
-    rule_stats = RuleStats(URL, headers, session_cookie)
+    rule_stats = RuleStats(URL, headers, session_cookie,
+                           auto_accept_host_keys=getattr(args, "auto_accept_host_keys", False))
     rule_stats.test_ssh()
     rule_stats.get_vm_rule_stats()
     rule_stats.get_esxi_rule_stats()

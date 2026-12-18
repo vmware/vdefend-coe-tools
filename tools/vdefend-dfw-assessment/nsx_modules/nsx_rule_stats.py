@@ -28,7 +28,7 @@ class RuleStats:
         cookie (dict): Session cookie for authentication
     """
 
-    def __init__(self, url, headers, cookie):
+    def __init__(self, url, headers, cookie, auto_accept_host_keys=False):
         """
         Initialize RuleStats object.
 
@@ -36,10 +36,33 @@ class RuleStats:
             url (str): NSX Manager URL
             headers (dict): HTTP headers for API requests
             cookie (dict): Session cookie for authentication
+            auto_accept_host_keys (bool): If True, automatically accept unknown
+                SSH host keys (insecure). Defaults to False, which only trusts
+                hosts already present in known_hosts.
         """
         self._url = url
         self.headers = headers
         self.cookie = cookie
+        self.auto_accept_host_keys = auto_accept_host_keys
+        self._warned_auto_accept = False
+
+    def _new_ssh_client(self):
+        """
+        Create an SSH client with the configured host key policy.
+
+        Strict by default (RejectPolicy against known_hosts). Auto-accepting
+        unknown host keys is only enabled when explicitly requested.
+        """
+        client = paramiko.SSHClient()
+        client.load_system_host_keys()
+        if self.auto_accept_host_keys:
+            if not self._warned_auto_accept:
+                print('\033[33m' + "WARNING: --auto-accept-host-keys is set. SSH host keys are NOT being verified." + '\033[0m')
+                self._warned_auto_accept = True
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        else:
+            client.set_missing_host_key_policy(paramiko.RejectPolicy())
+        return client
 
     def test_ssh(self):
         """
@@ -56,9 +79,7 @@ class RuleStats:
         failed_connections = []
         for index, row in tqdm(df_transport_nodes.iterrows(), total=len(df_transport_nodes), desc="Testing SSH access to ESXi hosts....Please Wait", bar_format='{n_fmt}/{total_fmt} | {l_bar}{bar} {rate_fmt}{postfix}', colour='green'):
             # Create an SSH client instance
-            client = paramiko.SSHClient()
-            # Automatically add the server's host key
-            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            client = self._new_ssh_client()
             # Connect to the remote server
             try:
                 client.connect(hostname=row["IP Address"], port=row["SSH Port"],
@@ -66,9 +87,15 @@ class RuleStats:
             except paramiko.AuthenticationException:
                 failed_connections.append(
                     [row["Hostname"], ["Authentication failed, please check your credentials"]])
-            except paramiko.SSHException as e:
+            except paramiko.BadHostKeyException as e:
                 failed_connections.append(
-                    [row["Hostname"], f"SSH connection error: {e}"])
+                    [row["Hostname"], f"Host key mismatch: {e}"])
+            except paramiko.SSHException as e:
+                msg = f"SSH connection error: {e}"
+                if "not found in known_hosts" in str(e):
+                    msg += (". Host key is not trusted: SSH to the host once to add it to known_hosts, "
+                            "or re-run with --auto-accept-host-keys")
+                failed_connections.append([row["Hostname"], msg])
             except Exception as e:
                 failed_connections.append(
                     [row["Hostname"], f"An unexpected error occurred: {e}"])
@@ -112,8 +139,7 @@ class RuleStats:
         df_transport_nodes = pandas.read_csv(
             f"input_ssh_spec_{self._url[len('https://'):]}.csv", na_filter=False)
         for index, row in tqdm(df_transport_nodes.iterrows(), total=len(df_transport_nodes), desc="Exporting vDefend DFW VM Rule Stats from ESXi hosts....Please Wait", bar_format='{n_fmt}/{total_fmt} | {l_bar}{bar} {rate_fmt}{postfix}', colour='green'):
-            client = paramiko.SSHClient()
-            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            client = self._new_ssh_client()
             client.connect(hostname=row["IP Address"], port=row["SSH Port"],
                            username=row["Username"], password=row["Password"])
             if client.get_transport() is not None and client.get_transport().is_active():
@@ -214,8 +240,7 @@ class RuleStats:
         df_transport_nodes = pandas.read_csv(
             f"input_ssh_spec_{self._url[len('https://'):]}.csv", na_filter=False)
         for index, row in tqdm(df_transport_nodes.iterrows(), total=len(df_transport_nodes), desc="Exporting vDefend DFW Host Rule Stats from ESXi hosts....Please Wait", bar_format='{n_fmt}/{total_fmt} | {l_bar}{bar} {rate_fmt}{postfix}', colour='green'):
-            client = paramiko.SSHClient()
-            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            client = self._new_ssh_client()
             client.connect(hostname=row["IP Address"], port=row["SSH Port"],
                            username=row["Username"], password=row["Password"])
             if client.get_transport() is not None and client.get_transport().is_active():

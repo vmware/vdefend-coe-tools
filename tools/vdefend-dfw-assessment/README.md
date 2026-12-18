@@ -82,6 +82,9 @@ Collect DFW rule statistics from ESXi hosts via SSH.
 
 1. Complete Mode 1 (export_dfw) first
 2. Edit `input_ssh_spec_<IP>.csv` and fill in SSH credentials for ESXi hosts
+3. Trust the ESXi host SSH keys. By default, only hosts already present in `~/.ssh/known_hosts` are accepted.
+   Either SSH to each host once, or run `ssh-keyscan -H <ESXI_HOST> >> ~/.ssh/known_hosts` after verifying the
+   host key fingerprint. For lab or otherwise trusted networks, you can instead pass `--auto-accept-host-keys`.
 
 ```shell
 python dfw_assessment.py get_rulestats -i <NSX_MANAGER_IP> -u <USERNAME>
@@ -92,6 +95,8 @@ python dfw_assessment.py get_rulestats -i <NSX_MANAGER_IP> -u <USERNAME>
 - `-i, --nsx_manager_ip`: NSX Manager IP address or FQDN (required)
 - `-u, --username`: Username with Enterprise Admin privileges (required)
 - `-p, --password`: Password (optional, will prompt if not provided)
+- `--auto-accept-host-keys`: Automatically accept unknown ESXi SSH host keys (optional, **insecure**: host
+  identity is not verified. Use only on trusted networks)
 
 **Output:**
 
@@ -347,6 +352,8 @@ The following assessments are currently supported:
 - Verify SSH is enabled on ESXi hosts
 - Check firewall rules between tool and ESXi hosts
 - Verify SSH credentials in `input_ssh_spec_<IP>.csv`
+- If the error says the host key is not found in known_hosts, SSH to the host once (or use `ssh-keyscan`) to trust it,
+  or re-run with `--auto-accept-host-keys` on a trusted network
 
 **API Errors:**
 
@@ -504,3 +511,13 @@ This tool is covered by the license in the `LICENSE.md` file at the root of this
 - Optimized IP-based group mapping with timeout
 - Improved documentation
 - HTML assessment report
+
+### Version 1.2.0
+
+- **Security:** `get_rulestats` now verifies ESXi SSH host keys by default. Only hosts already present in
+  `~/.ssh/known_hosts` are trusted; unknown hosts are rejected instead of being silently accepted
+- New `--auto-accept-host-keys` option for `get_rulestats` to opt in to the previous behavior of automatically
+  accepting unknown host keys (insecure, use only on trusted networks)
+- Clearer SSH connectivity errors for untrusted or changed host keys
+- **Upgrade note:** if you previously ran `get_rulestats` without any SSH setup, either SSH to each ESXi host once
+  (or use `ssh-keyscan`) to trust its key, or add `--auto-accept-host-keys`
