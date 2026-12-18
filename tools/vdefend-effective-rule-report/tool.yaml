@@ -1,0 +1,10 @@
+name: "vDefend DFW Effective Rule Report"         # Shown verbatim in the sidebar, catalog and page title (custom capitalisation OK)
+slug: "vdefend-effective-rule-report"             # Must match folder name under tools/
+description: "Automate the collection of effective vDefend Distributed Firewall (DFW) rules applied at the VM vNIC level, and export the data into a report"
+languages:                              # One or more of: python | go | powershell
+  - "powershell"
+category: "operations"                  # Allowed: assessment | migration | operations | automation | troubleshooting
+status: "stable"                        # Allowed: experimental | beta | stable | deprecated
+version: "1.0.0"
+maintainers:
+  - "@jpolcar-broadcom"
