@@ -1,0 +1,10 @@
+name: "DFW-to-Redirect-Clone"          # Shown verbatim in the sidebar, catalog and page title (custom capitalisation OK)
+slug: "vdefend-dfw-to-redirect"          # Must match folder name under tools/
+description: "Copies a Distributed Firewall (DFW) Security Policy and its rules into a Redirection Policy that points to a Service Chain, all on the same NSX Manager."
+languages:                          # One or more of: python | go | powershell
+  - "powershell"
+category: "migration"              # Allowed: assessment | migration | operations | automation | troubleshooting
+status: "stable"                    # Allowed: experimental | beta | stable | deprecated
+version: "2.1.0"
+maintainers:
+  - "@jpolcar-broadcom"

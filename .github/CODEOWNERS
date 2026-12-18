@@ -1,10 +1,13 @@
 # Global repository & CI owners
+
 * @vmware/ANS-admin
 
 # Explicit CODEOWNERS ownership
+
 /.github/CODEOWNERS @vmware/ANS-admin
 
 # Per-tool ownership (Contributors: append your tool path below)
-# /tools/example-tool/ @your-github-handle
+
 /tools/vdefend-config-migrator/ @jpolcar-broadcom
 /tools/vdefend-dfw-assessment/ @dcoghlan-broadcom @jpolcar-broadcom
+/tools/vdefend-dfw-to-redirect/ @jpolcar-broadcom

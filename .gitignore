@@ -42,3 +42,5 @@ DFW_Assessment_Extract_*.xlsx
 DFW_RuleStats_Extract_*.xlsx
 vDefend_LM_Assessment_Report_*.html
 vDefend_GM_Assessment_Report_*.html
+# vdefend-dfw-to-redirect
+migrator.log
