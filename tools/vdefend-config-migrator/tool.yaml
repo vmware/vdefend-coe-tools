@@ -5,7 +5,7 @@ languages:                          # One or more of: python | go | powershell
   - "powershell"
 category: "migration"              # Allowed: assessment | migration | operations | automation | troubleshooting
 status: "stable"                    # Allowed: experimental | beta | stable | deprecated
-version: "2.1.0"
+version: "2.2.0"
 maintainers:
   - "@jpolcar-broadcom"
 min_product_version: "vDefend 3.2+" # Optional string
