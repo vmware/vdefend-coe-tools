@@ -1,7 +1,7 @@
 # vDefend Configuration Migrator
 
 ![PowerShell](https://img.shields.io/badge/Language-PowerShell-blue)
-![Version](https://img.shields.io/badge/Migrator-v2.1-green)
+![Version](https://img.shields.io/badge/Migrator-v2.2.0-green)
 
 ```mermaid
 flowchart LR;
@@ -10,7 +10,7 @@ flowchart LR;
     S==>EX["4: Export Effective IPs"];
     EX==>AD["5: Add Effective IPs<br/>(Static, Source & Destination)"];
     AD==>B["7: Copy Groups"];
-    B-.->Z["18-22: Delete/Revert"];
+    B-.->Z["19-23: Delete/Revert"];
     B==>C["8: Copy Services"];
     C==>D["9: Copy Profile Attributes"];
     C-.->Z;
@@ -27,6 +27,7 @@ flowchart LR;
     I-.->G;
     J-.->G;
     G==>CL["15: Cleanup Effective IPs"];
+    CL==>CT["18: Cleanup Migration Tags"];
 ```
 
 ## Table of Contents
@@ -40,6 +41,7 @@ flowchart LR;
     1. [Parameters [Migrator]](#parameters-migrator)
     1. [Execute [Migrator]](#execute-migrator)
     1. [Output [Migrator]](#output-migrator)
+1. [Selective Security Policy Migration](#selective-security-policy-migration)
 1. [Sync Modes](#sync-modes)
 1. [Destination Modes](#destination-modes)
 
@@ -167,7 +169,10 @@ This script will GET the current objects in the source NSX Manager and execute P
 * *(Optional)* **StopOnError**: This option will determine if the script waits for user-input to continue if an error is received during an API call. Set to $True by default. Accepts $True or $False.  
 * *(Optional)* **SyncMode**: Controls what happens when an object already exists at the destination and has changed at the source since it was last migrated. `ReportOnly` (default) reports the drift without changing the destination. `AutoUpdate` automatically pushes source changes to the destination. See [Sync Modes](#sync-modes).  
 * *(Optional)* **DriftReportOutput**: The csv filename for the drift report listing existing destination objects that are out of sync. Set to Reports\DriftReport_&lt;timestamp&gt;.csv by default. See [Sync Modes](#sync-modes).  
-* *(Optional)* **HtmlReportOutput**: The filename for the HTML migration report that is written after each migration action (options 7-12 and 16) and each delete action (options 18-22). Set to Reports\MigrationReport_&lt;timestamp&gt;.html by default. See [Migration Report](#migration-report).  
+* *(Optional)* **HtmlReportOutput**: The filename for the HTML migration report that is written after each migration action (options 7-12, 16 and 18) and each delete action (options 19-23). Set to Reports\MigrationReport_&lt;timestamp&gt;.html by default. See [Migration Report](#migration-report).  
+* *(Optional)* **SecurityPolicyNames**: One or more Security Policy display names or IDs to migrate with Option 11 (Select). When set, Option 11 skips the A/S prompt and the interactive picker, and goes straight to the dependency preview. Example: `-SecurityPolicyNames "App1-Policy","App2-Policy"`. See [Selective Security Policy Migration](#selective-security-policy-migration).  
+* *(Optional)* **SecurityPolicyFile**: A text file with one Security Policy display name or ID per line (blank lines and lines starting with `#` are ignored). Behaves like *SecurityPolicyNames*; both can be combined.  
+* *(Optional)* **PolicyDependencyOutput**: The csv filename for the dependency list produced by a selective Security Policy migration. Set to Reports\PolicyDependencies_&lt;timestamp&gt;.csv by default.  
 * *(Optional)* **VerboseOutput**: This switch will enable verbose output for all POST and PATCH API calls, including the JSON body.
 
 ### Execute [Migrator]
@@ -217,7 +222,7 @@ This script will GET the current objects in the source NSX Manager and execute P
     "8:  Copy Services"
     "9:  Copy Profile Attributes"
     "10: Copy Context Profiles"
-    "11: Copy Security Policies and Rules"
+    "11: Copy Security Policies and Rules (All or Selected)"
     "12: Copy All"
 
     --- Post-Migration ---
@@ -226,28 +231,31 @@ This script will GET the current objects in the source NSX Manager and execute P
     "15: Cleanup Effective IPs"
     "16: Enable Migrated Rules"
     "17: Apply Segment Port Tags"
+    "18: Cleanup Migration Tags"
 
     --- Rollback ---
-    "18: Delete Copied Groups"
-    "19: Delete Copied Services"
-    "20: Delete Copied Context Profiles"
-    "21: Delete Copied Security Policies and Rules"
-    "22: Delete All Copied"
+    "19: Delete Copied Groups"
+    "20: Delete Copied Services"
+    "21: Delete Copied Context Profiles"
+    "22: Delete Copied Security Policies and Rules"
+    "23: Delete All Copied"
 
     --- Other ---
-    "23: Build NSX Domain Map"
-    "24: Set Destination Scope"
+    "24: Build NSX Domain Map"
+    "25: Set Destination Scope"
     
     "Q:  Quit"
     ```
 
 > **NOTE**  
+> Selecting Option 11 asks whether to copy **(A)ll** Security Policies (the original behavior) or **(S)elect** specific policies. In Select mode, every Group, Service, Context Profile and Custom Attribute the chosen policies need, including nested child groups and services, is migrated automatically first. See [Selective Security Policy Migration](#selective-security-policy-migration).
+>
 > Selecting Option 12 will copy all Groups, Services, Profile Attributes, Context Profiles, Security Policies and Rules in that order.
 >
-> Similarly Option 22 will delete all Rules, Security Policies, Context Profiles, Services and Groups in that order.
+> Similarly Option 23 will delete all Rules, Security Policies, Context Profiles, Services and Groups in that order.
 >
 > You may need to run the delete operation more than once to delete remaining objects that may have had dependencies, such as nested groups.  
-> If multiple NSX Domains exist in the source NSX Manager, use option 23 to build the Source -> Destination domain mapping.  
+> If multiple NSX Domains exist in the source NSX Manager, use option 24 to build the Source -> Destination domain mapping.  
 > Selecting Option 2 will Export a multi-tab Excel file with any duplicate objects discovered (ImportExcel module required). This can be run before executing a migration and is particularly useful if migrating into a brownfield NSX environment.
 >
 > Selecting Option 3 scans the source Security Groups for static members (VMs, vNICs, Segment Ports, etc.) and appends them to the *GroupMembers.csv* file (*-GrpMemberOutput*) without copying any groups. Members already listed in the file are not added again. This file is later consumed by Option 14 (Apply Static Group Members). See [Group Members](#group-members)
@@ -256,7 +264,9 @@ This script will GET the current objects in the source NSX Manager and execute P
 >
 > Selecting Option 16 enables all rules in the Security Policies that were copied to the destination (rules are migrated disabled by default via the `DisableRules` parameter). It lists the disabled rules and requires typing `ENABLE` to proceed.
 >
-> Selecting Option 24 opens the interactive destination scope selector. The current scope is shown next to the option label (e.g. `[default]`, `[org1/proj1]`, or `[org1/proj1/vpc1]`). The selector prompts for Org → Project → VPC in sequence; leaving the VPC prompt blank selects Project scope. This is equivalent to providing `DestinationOrg`, `DestinationProject`, and `DestinationVpc` as script parameters, but allows changing the scope at any point during an interactive session.
+> Selecting Option 18 removes the tags the Migrator added to destination objects: `Migrator-LastSync` on every migrated object, plus `Mig-Source`, `Mig-Prefix` and the `Mig-Group` / `Mig-Service` / `Mig-Profile` duplicate markers added when a **Prefix** is used. It scans the Groups, Services, Context Profiles and Security Policies in the current destination scope, lists every object that carries one of these tags, and requires typing `CLEANUP` to proceed. Each object is re-read and PATCHed back with its read-only fields (`_revision`, `_create_time`, `path`, `unique_id`, etc.) removed and only its tag list changed. All other tags and configuration are kept, and Security Policy rules are not touched. Run this only after the migration is complete: once the tags are gone, [drift detection](#sync-modes) no longer recognizes the objects as migrated.
+>
+> Selecting Option 25 opens the interactive destination scope selector. The current scope is shown next to the option label (e.g. `[default]`, `[org1/proj1]`, or `[org1/proj1/vpc1]`). The selector prompts for Org → Project → VPC in sequence; leaving the VPC prompt blank selects Project scope. This is equivalent to providing `DestinationOrg`, `DestinationProject`, and `DestinationVpc` as script parameters, but allows changing the scope at any point during an interactive session.
 >
 > **Effective IP Remediation (Options 4 / 5 / 15)** — When dynamic Security Groups are migrated, VM-derived (effective) IPs are lost as workloads move to the destination. Use options 4, 5, and 15 in this order to remediate:  
 >
@@ -265,6 +275,76 @@ This script will GET the current objects in the source NSX Manager and execute P
 > 3. **Option 7 – Copy Groups**: Run the normal Copy Groups step. Because the effective IPs are now static members on the source, they are carried to the destination automatically.  
 > 4. *(Migrate workloads and apply tags as normal.)*  
 > 5. **15 – Cleanup Effective IPs**: Reads the same manifest and removes exactly those IPs from the source, destination, or both groups based on user selection. Pre-existing static members are never removed. An `IPAddressExpression` that becomes empty after removal is dropped entirely (along with its adjacent `ConjunctionOperator`).
+
+## Selective Security Policy Migration
+
+Use this to migrate one application (or a handful of policies) at a time instead of the whole DFW configuration. Select **Option 11** and answer **S** at the prompt:
+
+```Console
+Copy (A)ll Security Policies, or (S)elect specific policies (their dependencies are migrated automatically)? [A/S] (default A)
+```
+
+### Choosing the policies
+
+The script lists every user-created Security Policy in the mapped source domain(s), with its domain, category, sequence, rule count, applied-to scope and whether it already exists at the destination.
+
+* **Grid (Windows desktop sessions)**: A filterable `Out-GridView` window opens. Use the filter box, select one or more rows (Ctrl/Shift-click) and click **OK**. **Cancel** returns to the menu.
+* **Console (fallback, or when no GUI is available)**: A numbered list is shown. Enter:
+  * `1,3,7-12` to select by number or range
+  * `all` to select every policy currently listed
+  * `/text` to filter the list (by name, category, domain or ID), or `/` to clear the filter
+  * `c` to cancel
+* **Non-interactive**: Supply `-SecurityPolicyNames` and/or `-SecurityPolicyFile`. Entries are matched case-insensitively against the display name or ID. Entries that don't match are reported and ignored. A name that exists in more than one domain selects all matches.
+
+    ```Powershell
+    .\vDefendMigrator.ps1 -SourceNsxManager "*IP/FQDN*" -SourceUsername "*myuser*" -DestinationNsxManager "*IP/FQDN*" -DestinationUsername "*myuser*" -SecurityPolicyFile ".\App1-Policies.txt"
+    ```
+
+    ```Text
+    # App1-Policies.txt
+    App1-Web-Policy
+    App1-DB-Policy
+    ```
+
+### How dependencies are resolved
+
+The script reads the policy's Applied To scope and every rule's sources, destinations, Applied To, services and context profiles, then follows them recursively:
+
+| Object | What is followed | Notes |
+| ------ | ---------------- | ----- |
+| **Groups** | `PathExpression` group members (nested groups), any depth | Child groups are always created before their parents. Groups in a source domain that is not in the Domain Map are reported (use Option 24). |
+| **Services** | `NestedServiceServiceEntry` references, any depth | Child services are created first. Referenced system services are shared or copied exactly as Option 8 does, but only the ones the policies use. |
+| **Context Profiles** | Custom (non-system) profiles used by the rules | System profiles are referenced, not copied. |
+| **Custom Attributes** | The `CUSTOM_URL` / `DOMAIN_NAME` values used by those profiles | Only the referenced values are added, not every custom attribute. |
+
+Things that are **not** migrated, and are reported instead:
+
+* System-created groups, services and profiles (a warning is raised if one is missing at the destination).
+* Segments, segment ports and other infrastructure objects that a group references as a static path member.
+* References that no longer exist at the source.
+
+`ANY` and raw IP addresses in rules are ignored, since they need no dependency.
+
+### Preview and confirmation
+
+Before anything is changed, the script prints each selected policy with its dependency tree. Every object is tagged **[new]**, **[exists - sync checked]** or **[system - referenced]**. Totals, unresolved references and missing system objects are listed too. The same list is written to *PolicyDependencies_&lt;timestamp&gt;.csv* (*-PolicyDependencyOutput*). Nothing is migrated until you answer **Y**; this applies even when the policies were supplied through parameters.
+
+### Migration order and sync behavior
+
+The objects are migrated in this order: Groups → Services → Custom Attributes → Context Profiles → Security Policies and Rules. Each step reuses the matching Copy option (7–11), restricted to the required objects. That means **Prefix**, duplicate tagging, Project/VPC handling and the Resource Share all behave exactly as they do for a full copy. Objects that already exist at the destination go through the normal drift check and follow the current **SyncMode** (see [Sync Modes](#sync-modes)). A dependency that is in drift still exists at the destination, so it doesn't block its policy.
+
+If a required dependency **fails** or is **skipped** (for example, an unsupported member type in a VPC), every policy that needs it is marked **Skipped** and is not sent to NSX. The reason appears on the report's *Issues* tab. Fix the dependency and run Option 11 → Select again.
+
+Selected policies are appended at the destination in their original relative order. Rules follow the `DisableRules` parameter, as usual.
+
+### Reporting and logging
+
+* The HTML [Migration Report](#migration-report) adds a **Policy Selection** tab with one section per selective run. Each section lists the selected policies and their outcome, every dependency (with its parent / nesting, depth, the policies that required it, whether it existed before the run, and its outcome), and the unresolved / system references.
+* The *Results* tab gains a **Required By** column showing which selected policy pulled each object in.
+* The log file records the selection method, every resolved dependency chain (e.g. `Group 'web' <- Group 'app-all' <- policy 'App1'`), the preview answer, each phase and the final summary. These entries are tagged `[PolicySelect]`.
+* Rollback options 19–23 work from the Migrator's ownership/prefix tags, so they also remove objects created by a selective migration.
+
+**[Back to top](#table-of-contents)**
 
 ## Sync Modes
 
@@ -292,6 +372,7 @@ Each object the Migrator creates or updates is stamped with a `Migrator-LastSync
 * Objects that are **Up To Date** are skipped.
 * Objects with **Destination Modified** drift are **never overwritten**, in either mode. They are reported for manual reconciliation so that manual changes at the destination are not lost.
 * Existing destination objects that have no `Migrator-LastSync` tag (not created by the Migrator) are treated as source-modified and will be updated and tagged in `AutoUpdate` mode. Review the `ReportOnly` output first if the destination is a brownfield environment.
+* Option 18 (Cleanup Migration Tags) removes the `Migrator-LastSync` tags. After cleanup, every previously migrated object is treated as not created by the Migrator.
 
 Object-specific behavior in `AutoUpdate` mode:
 
@@ -362,7 +443,7 @@ VPC mode (supply VPC ID on the command line):
 .\vDefendMigrator.ps1 -SourceNsxManager "10.0.0.1" -SourceUsername "admin" -DestinationNsxManager "10.0.0.2" -DestinationUsername "admin" -DestinationOrg "default" -DestinationProject "my-project" -DestinationVpc "my-vpc"
 ```
 
-VPC mode (select interactively via menu option 24 — Set Destination Scope):
+VPC mode (select interactively via menu option 25 — Set Destination Scope):
 
 ```Powershell
 The scope selector will list Orgs → Projects → VPCs in sequence. Leave the VPC prompt blank to revert to Project scope.
@@ -409,7 +490,7 @@ The filename and location can be changed with the ***-EffectiveIpOutput*** param
 
 ### Migration Report
 
-After every migration action (**Copy Groups / Services / Profile Attributes / Context Profiles / Security Policies / Copy All** and **Enable Migrated Rules**) and every rollback action (**Delete Copied ...** options) the script writes a self-contained HTML report to *Reports\MigrationReport_&lt;timestamp&gt;.html*. One file is created per script session and is rewritten after each action, so it always reflects everything done so far. Open it in any browser; no internet access is needed.
+After every migration action (**Copy Groups / Services / Profile Attributes / Context Profiles / Security Policies / Copy All**, **Enable Migrated Rules** and **Cleanup Migration Tags**) and every rollback action (**Delete Copied ...** options) the script writes a self-contained HTML report to *Reports\MigrationReport_&lt;timestamp&gt;.html*. One file is created per script session and is rewritten after each action, so it always reflects everything done so far. Open it in any browser; no internet access is needed.
 
 | Tab | Contents |
 | --- | --- |
@@ -423,7 +504,9 @@ After every migration action (**Copy Groups / Services / Profile Attributes / Co
 
 Delete actions appear on the **Results** tab as *Group (Delete)*, *Service (Delete)*, *Context Profile (Delete)* and *Security Policy (Delete)*, with a status of **Deleted** or **Failed** (for example, still referenced by objects the Migrator does not manage).
 
-When the destination is a Local Manager, objects pushed down from a Global Manager (paths under `/global-infra`) are excluded from the delete list and from Enable Migrated Rules, because they are owned by the Global Manager. The exclusion count is shown in the console and on the **Warnings** tab.
+Tag cleanup appears on the **Results** tab as *Group Tags*, *Service Tags*, *Context Profile Tags* and *Security Policy Tags*, with a status of **Updated** (the detail lists the removed tags) or **Failed**.
+
+When the destination is a Local Manager, objects pushed down from a Global Manager (paths under `/global-infra`) are excluded from the delete list, from Enable Migrated Rules and from Cleanup Migration Tags, because they are owned by the Global Manager. The exclusion count is shown in the console and on the **Warnings** tab.
 
 The report only covers actions run in the current session. The *Sync & Drift* tab is the HTML equivalent of the drift CSV (*-DriftReportOutput*), which is still written.
 

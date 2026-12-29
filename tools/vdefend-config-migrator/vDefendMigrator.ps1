@@ -28,6 +28,9 @@ param (
 	[ValidateSet('ReportOnly', 'AutoUpdate')][string]$SyncMode = 'ReportOnly',
 	[string]$DriftReportOutput = "Reports\DriftReport.csv",
 	[string]$HtmlReportOutput = "Reports\MigrationReport.html",
+	[string[]]$SecurityPolicyNames,
+	[string]$SecurityPolicyFile,
+	[string]$PolicyDependencyOutput = "Reports\PolicyDependencies.csv",
 	[switch]$VerboseOutput
 )
 
@@ -53,8 +56,12 @@ if ($HtmlReportOutput -eq "Reports\MigrationReport.html") {
 	$HtmlReportOutput = "Reports\MigrationReport_$(Get-Date -Format 'yyyyMMdd_HHmmss').html"
 }
 
+if ($PolicyDependencyOutput -eq "Reports\PolicyDependencies.csv") {
+	$PolicyDependencyOutput = "Reports\PolicyDependencies_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
+}
+
 # ---- State used to build the HTML migration report -------------------------------------------
-$script:ToolVersion = "2.1"
+$script:ToolVersion = "2.2.0"
 $script:ReportStart = Get-Date
 $script:ScriptParamNames = @($MyInvocation.MyCommand.Parameters.Keys | Where-Object { $_ -notin [System.Management.Automation.PSCmdlet]::CommonParameters -and $_ -notin [System.Management.Automation.PSCmdlet]::OptionalCommonParameters })
 $script:BoundParamNames = @($PSBoundParameters.Keys)
@@ -72,6 +79,9 @@ $script:ActionResultStart = 0
 $script:ActionNoteStart = 0
 $script:LastRequestFailed = $false
 $script:LastRequestError = $null
+# Selective Security Policy migration state (option 11 -> Select)
+$script:PolicySelections = [System.Collections.Generic.List[object]]::new()
+$script:RequiredByMap = $null
 
 If (!($SourcePassword)) {
 	$PasswordPrompt = Read-Host -AsSecureString -Prompt "Enter the source NSX Manager password"
@@ -272,8 +282,16 @@ Function Add-MigrationResult {
 		[string]$Duplicate = "",
 		[string]$SourceModified = "",
 		[string]$DestinationModified = "",
-		[string]$LastSync = ""
+		[string]$LastSync = "",
+		[string]$RequiredBy = ""
 	)
+	# During a selective policy migration, annotate each result with the selected policies that required it
+	if (-not $RequiredBy -and $script:RequiredByMap) {
+		$rbKey = "$ObjectType|$SourceName"
+		if ($ObjectType -like 'Service (*') { $rbKey = "Service|$SourceName" }
+		if ($ObjectType -eq 'Rule') { $rbKey = "Security Policy|$(($SourceName -split ' \| ')[0])" }
+		if ($script:RequiredByMap.ContainsKey($rbKey)) { $RequiredBy = (@($script:RequiredByMap[$rbKey]) | Sort-Object -Unique) -join ', ' }
+	}
 	$script:MigrationResults.Add([PSCustomObject]@{
 			Run                 = $script:CurrentRun
 			Action              = $script:CurrentAction
@@ -287,6 +305,7 @@ Function Add-MigrationResult {
 			SourceModified      = $SourceModified
 			DestinationModified = $DestinationModified
 			LastSync            = $LastSync
+			RequiredBy          = $RequiredBy
 		})
 }
 
@@ -414,6 +433,17 @@ Function Test-ObjectDrift {
 # Copy all Groups
 
 Function Invoke-CopyGroups {
+	param (
+		# Optional: only copy these source group paths (ordered children-first). $null = copy all groups.
+		[string[]]$IncludeGroupPaths = $null
+	)
+	$groupFilter = $null
+	$groupFilterOn = ($null -ne $IncludeGroupPaths)
+	$groupOrder = @{}
+	if ($null -ne $IncludeGroupPaths) {
+		$groupFilter = [System.Collections.Generic.HashSet[string]]::new([string[]]@($IncludeGroupPaths))
+		for ($gi = 0; $gi -lt $IncludeGroupPaths.Count; $gi++) { if (-not $groupOrder.ContainsKey($IncludeGroupPaths[$gi])) { $groupOrder[$IncludeGroupPaths[$gi]] = $gi } }
+	}
 	Write-Host "Copying Groups..." -ForegroundColor Green
 	Write-Host
 	Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] " + "Copying Groups...")
@@ -495,7 +525,12 @@ Function Invoke-CopyGroups {
 		
 		# In Option 1.5, we want to evaluate ALL source groups, even if they exist at destination, to check for drift.
 		$SourceGroups = (Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/domains/$($Domain.SourceDomainID)/groups") | Where-Object { $_._system_owned -match 'False' -and $_._create_user -notmatch "system" } | Sort-Object { $_.expression.resource_type }
-		
+		if ($groupFilterOn) {
+			# Selective mode: keep only the required groups, ordered so nested child groups are created before their parents
+			$SourceGroups = @($SourceGroups | Where-Object { $groupFilter.Contains($_.path) } | Sort-Object { $groupOrder[$_.path] })
+			Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] [PolicySelect] Domain '$($Domain.SourceDomainID)': $($SourceGroups.Count) required group(s) selected for copy.")
+		}
+
 		# Cycle through each group
 		Foreach ($group in $SourceGroups) {
 			
@@ -1192,7 +1227,7 @@ Function Invoke-CopyGroups {
 		# Collect the latest Group data after all copy operations are complete
 
 		$DestinationGroups += ((Invoke-NSXRequest -Method 'GET' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri "/$dstapipath/api/v1/$(Get-DstScopeBase $Domain.DestinationDomainID)/groups") | Where-Object { $_._system_owned -match 'False' })
-		$SourceGroups += (Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/domains/$($Domain.SourceDomainID)/groups") | Where-Object { $_._system_owned -match 'False' -and $_._create_user -notmatch "system" -and $DestinationGroups.id -cnotcontains ($prefix + $_.id) } | Sort-Object { $_.expression.resource_type } | Select-Object display_name
+		$SourceGroups += (Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/domains/$($Domain.SourceDomainID)/groups") | Where-Object { $_._system_owned -match 'False' -and $_._create_user -notmatch "system" -and $DestinationGroups.id -cnotcontains ($prefix + $_.id) -and (-not $groupFilterOn -or $groupFilter.Contains($_.path)) } | Sort-Object { $_.expression.resource_type } | Select-Object display_name
             
 	}
 	# If any Groups remain that have not been successfully copied then print them to screen and create a log entry
@@ -1474,23 +1509,217 @@ Function Invoke-EnableMigratedRules {
 	Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] " + "Enabling Rules Completed...")
 }
 
+# ---------------------------------------------------------------------------
+# Post-migration tag cleanup
+# ---------------------------------------------------------------------------
+
+# Tag scopes the Migrator stamps on destination objects:
+#   Migrator-LastSync                   - every migrated object (drift tracking)
+#   Mig-Source / Mig-Prefix             - added when a Prefix is used
+#   Mig-Group / Mig-Service / Mig-Profile - Duplicate / Duplicate-ID / Duplicate-Name markers (Prefix only)
+$script:MigratorTagScopes = @('Migrator-LastSync', 'Mig-Source', 'Mig-Prefix', 'Mig-Group', 'Mig-Service', 'Mig-Profile')
+
+# Read-only / system-managed fields common to NSX Policy objects. These are stripped at every level of
+# the object (including nested expressions and service entries) before it is sent back in a PATCH.
+# Any property whose name starts with '_' (_revision, _create_time, _links, ...) is also stripped.
+$script:NsxReadOnlyFields = @('path', 'parent_path', 'relative_path', 'remote_path', 'realization_id', 'unique_id', 'marked_for_delete', 'overridden', 'owner_id', 'origin_site_id')
+
+# Return a copy of an NSX object (as returned by Invoke-RestMethod) with all read-only fields removed.
+# $ExtraFields are removed from the top level only (type-specific read-only fields or child collections
+# that must not be re-sent). Arrays are always preserved as arrays, including single-element and empty ones.
+Function Remove-NsxReadOnlyFields {
+	param (
+		$InputObject,
+		[string[]]$ExtraFields = @()
+	)
+	if ($InputObject -is [System.Management.Automation.PSCustomObject]) {
+		$clean = [ordered]@{}
+		foreach ($prop in $InputObject.PSObject.Properties) {
+			if ($prop.Name.StartsWith('_') -or $prop.Name -in $script:NsxReadOnlyFields -or $prop.Name -in $ExtraFields) { continue }
+			$clean[$prop.Name] = Remove-NsxReadOnlyFields -InputObject $prop.Value
+		}
+		return $clean
+	}
+	if ($InputObject -is [System.Collections.IList]) {
+		$items = [System.Collections.Generic.List[object]]::new()
+		foreach ($item in $InputObject) { $items.Add((Remove-NsxReadOnlyFields -InputObject $item)) }
+		return , $items.ToArray()
+	}
+	return $InputObject
+}
+
+# Remove the Migrator tags (see $script:MigratorTagScopes) from every Group, Service, Context Profile and
+# Security Policy in the current destination scope. Each object is re-read, stripped of its read-only fields
+# and PATCHed back with only its tag list changed, so no other configuration is modified. Security Policy
+# rules are not included in the PATCH and are left untouched.
+Function Invoke-CleanupMigrationTags {
+
+	Write-Host "Cleaning up Migrator tags on destination objects..." -ForegroundColor Green
+	Write-Host
+
+	# Collections to scan in the current destination scope. Groups and Security Policies are domain (or VPC)
+	# scoped; Services and Context Profiles live at the infra / project level.
+	$collections = [System.Collections.Generic.List[object]]::new()
+	$seenUris = [System.Collections.Generic.HashSet[string]]::new()
+	$dstDomainIds = @($DomainMap | ForEach-Object { $_.DestinationDomainID } | Where-Object { $_ } | Select-Object -Unique)
+	foreach ($dstDomainId in $dstDomainIds) {
+		$uri = "/$dstapipath/api/v1/$(Get-DstScopeBase $dstDomainId)/groups"
+		if ($seenUris.Add($uri)) { $collections.Add([PSCustomObject]@{ Type = 'Group'; Uri = $uri; Extra = @('reference', 'state') }) }
+	}
+	$uri = "/$dstapipath/api/v1/$dstinfrapath/services"
+	if ($seenUris.Add($uri)) { $collections.Add([PSCustomObject]@{ Type = 'Service'; Uri = $uri; Extra = @('is_default') }) }
+	$uri = "/$dstapipath/api/v1/$dstinfrapath/context-profiles"
+	if ($seenUris.Add($uri)) { $collections.Add([PSCustomObject]@{ Type = 'Context Profile'; Uri = $uri; Extra = @() }) }
+	foreach ($dstDomainId in $dstDomainIds) {
+		$uri = "/$dstapipath/api/v1/$(Get-DstScopeBase $dstDomainId -ObjectType 'securitypolicy')/security-policies"
+		# 'rules' / 'children' are excluded so the PATCH never touches the policy's rules.
+		if ($seenUris.Add($uri)) { $collections.Add([PSCustomObject]@{ Type = 'Security Policy'; Uri = $uri; Extra = @('rules', 'children', 'is_default', 'internal_sequence_number', 'lock_modified_by', 'lock_modified_time', 'rule_count', 'default_rule_id') }) }
+	}
+
+	# Find every object carrying at least one Migrator tag
+	$targets = [System.Collections.Generic.List[object]]::new()
+	foreach ($c in $collections) {
+		$objects = Invoke-NSXRequest -Method 'GET' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri $c.Uri
+		foreach ($obj in @($objects)) {
+			if (-not $obj -or -not $obj.path) { continue }
+			if ($obj._system_owned -eq $true) { continue }
+			# Objects pushed down from a Global Manager are owned by the GM and cannot be edited on a Local Manager
+			if (-not $DestinationGlobal -and $obj.path -like '/global-infra/*') { continue }
+			$migTags = @($obj.tags | Where-Object { $_.scope -in $script:MigratorTagScopes })
+			if ($migTags.Count -eq 0) { continue }
+			$targets.Add([PSCustomObject]@{
+					Type        = $c.Type
+					Name        = $obj.display_name
+					Path        = $obj.path
+					Extra       = $c.Extra
+					TagsRemoved = ($migTags | ForEach-Object { "$($_.scope)=$($_.tag)" }) -join '; '
+				})
+		}
+	}
+
+	if ($targets.Count -eq 0) {
+		$msg = "No destination objects with Migrator tags were found in the current destination scope."
+		Write-Host $msg -ForegroundColor Yellow
+		Write-Host
+		Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] " + $msg)
+		return
+	}
+
+	Write-Output ($targets | Select-Object Type, Name, @{ Name = 'Tags to remove'; Expression = { ($_.TagsRemoved -split '; ' | ForEach-Object { ($_ -split '=', 2)[0] } | Select-Object -Unique) -join ', ' } }) | Format-Table -AutoSize
+	Write-Host "The Migrator tags ($($script:MigratorTagScopes -join ', ')) will be removed from the $($targets.Count) object(s) listed above." -ForegroundColor Yellow
+	Write-Host "No other configuration is changed. Security Policy rules are not modified." -ForegroundColor Yellow
+	Write-Host "WARNING: After cleanup, drift detection no longer recognizes these objects as migrated, and later Copy runs will report them as 'Drift - Source Modified'. Run this only after the migration is complete." -ForegroundColor Red
+	Write-Host
+	$response = Read-Host "Type CLEANUP to proceed"
+	Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] " + "User response to removing Migrator tags from $($targets.Count) object(s) = " + $response)
+	Write-Host
+	if ($response -cne "CLEANUP") {
+		$msg = "Tag cleanup has been cancelled."
+		Write-Host $msg -ForegroundColor Yellow
+		Write-Host
+		Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] " + $msg)
+		return
+	}
+
+	$cleaned = 0
+	$failed = 0
+	foreach ($t in $targets) {
+		$objUri = "/$dstapipath/api/v1$($t.Path)"
+		$resultType = "$($t.Type) Tags"
+
+		# Re-read the object so the PATCH is built from its current state
+		$current = Invoke-NSXRequest -Method 'GET' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri $objUri -PassThruError
+		if (-not $current -or $current.IsError) {
+			$err = if ($current) { "[$($current.error_code)] $($current.error_message)" } else { 'Object not found.' }
+			$msg = "Failed to read $($t.Type) '$($t.Name)': $err"
+			Write-Host $msg -ForegroundColor Red
+			Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] " + $msg)
+			Add-MigrationResult -ObjectType $resultType -SourceName $t.Name -DestinationName $t.Name -Status 'Failed' -Detail $err
+			$failed++
+			continue
+		}
+
+		$removedTags = @($current.tags | Where-Object { $_.scope -in $script:MigratorTagScopes })
+		if ($removedTags.Count -eq 0) {
+			$msg = "$($t.Type) '$($t.Name)' no longer has Migrator tags; skipped."
+			Write-Host $msg -ForegroundColor DarkGray
+			Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] " + $msg)
+			continue
+		}
+		$keptTags = @($current.tags | Where-Object { $_ -and $_.scope -notin $script:MigratorTagScopes })
+
+		# Full object minus read-only fields, with only the tag list replaced. An empty array is sent
+		# explicitly so NSX clears the tags when only Migrator tags were present.
+		$body = Remove-NsxReadOnlyFields -InputObject $current -ExtraFields $t.Extra
+		$body['tags'] = [object[]]@($keptTags | ForEach-Object { [ordered]@{ scope = $_.scope; tag = $_.tag } })
+		$json = $body | ConvertTo-Json -Depth 20
+
+		$msg = "Removing Migrator tags from $($t.Type) '$($t.Name)'"
+		Write-Host $msg -ForegroundColor Yellow
+		Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] " + $msg)
+
+		$patchResult = Invoke-NSXRequest -Method 'PATCH' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri $objUri -Body $json -PassThruError
+		$removedText = ($removedTags | ForEach-Object { "$($_.scope)=$($_.tag)" }) -join '; '
+		if ($patchResult -and $patchResult.IsError) {
+			$err = "[$($patchResult.error_code)] $($patchResult.error_message)"
+			$msg = "  -> Failed to update $($t.Type) '$($t.Name)': $err"
+			Write-Host $msg -ForegroundColor Red
+			Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] " + $msg)
+			Add-Content -Path $LogFileOutput -Value ($json + "`r`n")
+			Add-MigrationResult -ObjectType $resultType -SourceName $t.Name -DestinationName $t.Name -Status 'Failed' -Detail $err
+			$failed++
+		}
+		else {
+			Add-MigrationResult -ObjectType $resultType -SourceName $t.Name -DestinationName $t.Name -Status 'Updated' -Detail "Removed tag(s): $removedText"
+			$cleaned++
+		}
+	}
+
+	$msg = "Tag Cleanup Completed: $cleaned object(s) cleaned, $failed failed."
+	Write-Host
+	Write-Host $msg -ForegroundColor Green
+	Write-Host
+	Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] " + $msg)
+}
+
 # Copy all Services
 
 Function Invoke-CopyServices {
-	
+	param (
+		# Optional: only copy these custom service IDs (ordered children-first). $null = copy all services.
+		[string[]]$IncludeServiceIds = $null,
+		# Optional: only share/copy these system service IDs. Only used together with -IncludeServiceIds.
+		[string[]]$IncludeSystemServiceIds = $null
+	)
+	$serviceFilter = $null
+	$serviceFilterOn = ($null -ne $IncludeServiceIds)
+	$serviceOrder = @{}
+	if ($null -ne $IncludeServiceIds) {
+		$serviceFilter = [System.Collections.Generic.HashSet[string]]::new([string[]]@($IncludeServiceIds))
+		for ($si = 0; $si -lt $IncludeServiceIds.Count; $si++) { if (-not $serviceOrder.ContainsKey($IncludeServiceIds[$si])) { $serviceOrder[$IncludeServiceIds[$si]] = $si } }
+	}
+
 	Write-Host "Copying Services..." -ForegroundColor Green
 	Write-Host
 	Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] " + "Copying Services...")
-	
+
 	# Collect services from the source that have not already been created at the destination. We split up not-nested vs nested services because the not-nested should be created first.
 	$AllServices = Invoke-NSXRequest -Method 'GET' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri "/$dstapipath/api/v1/$dstinfrapath/services"
 	$DestinationServices = $AllServices | Where-Object { $_.is_default -eq $false }
 	$SourceServices = (Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/services?default_service=false")
-    
+	if ($serviceFilterOn) {
+		$SourceServices = @($SourceServices | Where-Object { $serviceFilter.Contains($_.id) })
+		Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] [PolicySelect] $($SourceServices.Count) required custom service(s) selected for copy.")
+	}
+
 	$nestedServices = @($SourceServices | Where-Object { $_.service_entries.resource_type -contains "NestedServiceServiceEntry" })
 	$notNestedServices = @($SourceServices | Where-Object { $_.service_entries.resource_type -notcontains "NestedServiceServiceEntry" })
 
-	$combinedServices = $notNestedServices + $NestedServices 
+	$combinedServices = $notNestedServices + $NestedServices
+	if ($serviceFilterOn) {
+		# Selective mode: the dependency resolver already ordered nested child services before their parents
+		$combinedServices = @($SourceServices | Sort-Object { $serviceOrder[$_.id] })
+	}
 
 	# In Project/VPC mode, system-owned services do not exist in the project scope; they live at the
 	# global /infra/services/ path. Fetch all source services (which carry the _system_owned property)
@@ -1499,6 +1728,11 @@ Function Invoke-CopyServices {
 
 	# Compare system services at source and destination, and copy any that are missing at the destination
 	$SourceSystemServices = @($AllSourceServices | Where-Object { $_.is_default -eq $true -and $_._system_owned -match 'True' })
+	if ($serviceFilterOn) {
+		# Selective mode: only share/copy the system services referenced by the selected policies
+		$sysFilter = @($IncludeSystemServiceIds)
+		$SourceSystemServices = @($SourceSystemServices | Where-Object { $sysFilter -ccontains $_.id })
+	}
 	$DestinationSystemServices = @($AllServices | Where-Object { $_.is_default -eq $true -and $_._system_owned -match 'True' })
 
 	if ($script:DestMode -eq 'project' -or $script:DestMode -eq 'vpc') {
@@ -1895,6 +2129,10 @@ Function Invoke-CopyServices {
 		$SourceServices = (Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/services?default_service=false") | Where-Object { $DestinationServices.id -cnotcontains $_.id }
 	}
 	
+	if ($serviceFilterOn) {
+		$SourceServices = @($SourceServices | Where-Object { $serviceFilter.Contains($_.id) })
+	}
+
 	# If any Services remain that have not been successfully copied then print them to screen and create a log entry
 	If ($SourceServices) {
 		$msg = "In summary, the following Services could not been copied:"
@@ -1914,15 +2152,30 @@ Function Invoke-CopyServices {
 # Copy all Custom Attributes 
 
 Function Invoke-CopyAttributes {
-	
+	param (
+		# Optional: only copy these values, e.g. @{ CUSTOM_URL = @('a.com'); DOMAIN_NAME = @('*.b.com') }. $null = copy all.
+		[hashtable]$IncludeAttributes = $null
+	)
+
 	Write-Host "Copying Custom Attributes..." -ForegroundColor Green
 	Write-Host
 	Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] " + "Copying Custom Attributes...")
-	
+
 	$DestinationAttributes = (Invoke-NSXRequest -Method 'GET' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri "/$dstapipath/api/v1/$dstinfrapath/context-profiles/attributes?attribute_source=CUSTOM").attributes
 	$SourceAttributes = (Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/context-profiles/attributes?attribute_source=CUSTOM").attributes | Select-Object key, value, datatype
 	$CustomUrls = ($SourceAttributes | Where-Object { $_.key -eq "CUSTOM_URL" -and ($DestinationAttributes | Where-Object { $_.key -eq "CUSTOM_URL" }).value -notcontains $_.value }).value
 	$CustomDomains = ($SourceAttributes | Where-Object { $_.key -eq "DOMAIN_NAME" }).value | Where-Object { ($DestinationAttributes | Where-Object { $_.key -eq "DOMAIN_NAME" }).value -notcontains $_ }
+	if ($null -ne $IncludeAttributes) {
+		# Selective mode: only the custom values referenced by the required Context Profiles
+		$wantUrls = @($IncludeAttributes['CUSTOM_URL'])
+		$wantDomains = @($IncludeAttributes['DOMAIN_NAME'])
+		$CustomUrls = @($CustomUrls | Where-Object { $wantUrls -contains $_ })
+		$CustomDomains = @($CustomDomains | Where-Object { $wantDomains -contains $_ })
+		$alreadyThere = ($wantUrls.Count + $wantDomains.Count) - ($CustomUrls.Count + $CustomDomains.Count)
+		Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] [PolicySelect] Custom attributes: $($CustomUrls.Count + $CustomDomains.Count) to add, $alreadyThere already present at the destination.")
+		foreach ($v in $wantUrls) { if ($v -and $CustomUrls -notcontains $v) { Add-MigrationResult -ObjectType 'Custom Attribute' -SourceName "CUSTOM_URL: $v" -DestinationName "CUSTOM_URL: $v" -Status 'Up To Date' -Detail 'Already present at the destination.' } }
+		foreach ($v in $wantDomains) { if ($v -and $CustomDomains -notcontains $v) { Add-MigrationResult -ObjectType 'Custom Attribute' -SourceName "DOMAIN_NAME: $v" -DestinationName "DOMAIN_NAME: $v" -Status 'Up To Date' -Detail 'Already present at the destination.' } }
+	}
 
 	
 	If ($CustomUrls) {
@@ -1968,7 +2221,11 @@ Function Invoke-CopyAttributes {
 	$SourceAttributes = (Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/context-profiles/attributes?attribute_source=CUSTOM").attributes | Select-Object key, value, datatype
 	$CustomUrls = ($SourceAttributes | Where-Object { $_.key -eq "CUSTOM_URL" -and ($DestinationAttributes | Where-Object { $_.key -eq "CUSTOM_URL" }).value -notcontains $_.value }).value
 	$CustomDomains = ($SourceAttributes | Where-Object { $_.key -eq "DOMAIN_NAME" }).value | Where-Object { ($DestinationAttributes | Where-Object { $_.key -eq "DOMAIN_NAME" }).value -notcontains $_ }
-	
+	if ($null -ne $IncludeAttributes) {
+		$CustomUrls = @($CustomUrls | Where-Object { $wantUrls -contains $_ })
+		$CustomDomains = @($CustomDomains | Where-Object { $wantDomains -contains $_ })
+	}
+
 	# If any Attributes remain that have not been successfully copied then print them to screen and create a log entry
 	If ($CustomUrls) {
 		$msg = "In summary, the following Custom Urls could not been copied:"
@@ -1999,15 +2256,25 @@ Function Invoke-CopyAttributes {
 # Copy all Profiles
 
 Function Invoke-CopyContextProfiles {
-	
+	param (
+		# Optional: only copy these source context profile IDs. $null = copy all custom profiles.
+		[string[]]$IncludeProfileIds = $null
+	)
+	$profileFilterOn = ($null -ne $IncludeProfileIds)
+	$profileFilter = @($IncludeProfileIds)
+
 	Write-Host "Copying Context Profiles..." -ForegroundColor Green
 	Write-Host
 	Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] " + "Copying Context Profiles...")
-	
+
 	# Collect all Context Profiles
 	$AllContextProfiles = Invoke-NSXRequest -Method 'GET' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri "/$dstapipath/api/v1/$dstinfrapath/context-profiles/"
 	$DestinationContextProfiles = $AllContextProfiles | Where-Object { $_._system_owned -match "False" }
 	$SourceContextProfiles = (Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/context-profiles/") | Where-Object { $_._system_owned -match "False" }
+	if ($profileFilterOn) {
+		$SourceContextProfiles = @($SourceContextProfiles | Where-Object { $profileFilter -ccontains $_.id })
+		Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] [PolicySelect] $($SourceContextProfiles.Count) required context profile(s) selected for copy.")
+	}
 
 	# Accumulate destination paths of created context profiles for VPC Resource Share wiring.
 	$CreatedProfilePaths = [System.Collections.Generic.List[string]]::new()
@@ -2214,7 +2481,7 @@ Function Invoke-CopyContextProfiles {
 	# Collect the latest Context Profile data after all copy operations are complete
 	$AllContextProfiles = (Invoke-NSXRequest -Method 'GET' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri "/$dstapipath/api/v1/$dstinfrapath/context-profiles/") 
 	$DestinationContextProfiles = $AllContextProfiles | Where-Object { $_._system_owned -match "False" }
-	$SourceContextProfiles = (Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/context-profiles/") | Where-Object { $_._system_owned -match "False" } | Where-Object { $DestinationContextProfiles.id -cnotcontains ($prefix + $_.id) } | Select-Object -ExcludeProperty _revision, _last_modified_user, _last_modified_time, _create_user, _create_time, _protection, _system_owned, overridden, marked_for_delete, owner_id, realization_id, unique_id, parent_path, relative_path, id
+	$SourceContextProfiles = (Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/context-profiles/") | Where-Object { $_._system_owned -match "False" } | Where-Object { $DestinationContextProfiles.id -cnotcontains ($prefix + $_.id) -and (-not $profileFilterOn -or $profileFilter -ccontains $_.id) } | Select-Object -ExcludeProperty _revision, _last_modified_user, _last_modified_time, _create_user, _create_time, _protection, _system_owned, overridden, marked_for_delete, owner_id, realization_id, unique_id, parent_path, relative_path, id
 
 	
 	# If any Context Profiles remain that have not been successfully copied then print them to screen and create a log entry
@@ -2236,7 +2503,15 @@ Function Invoke-CopyContextProfiles {
 # Copy all DFW Security Policies & Rules
 
 Function Invoke-CopySecurityPolicies {
-	
+	param (
+		# Optional: only copy these source security policy paths. $null = copy all policies.
+		[string[]]$IncludePolicyPaths = $null,
+		# Optional: source policy paths to leave out (e.g. a required dependency failed to migrate).
+		[string[]]$SkipPolicyPaths = @()
+	)
+	$policyFilterOn = ($null -ne $IncludePolicyPaths)
+	$policyFilter = @($IncludePolicyPaths | Where-Object { $SkipPolicyPaths -cnotcontains $_ })
+
 	Write-Host "Copying Security Policies and their associated Rules for the distributed firewall..." -ForegroundColor Green
 	Write-Host
 	Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] " + "Copying Security Policies and their associated Rules for the distributed firewall...")
@@ -2245,6 +2520,10 @@ Function Invoke-CopySecurityPolicies {
 	
 	$SourceRules = (Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/search/query?query=resource_type:Rule AND parent_path:(*security-policies*)")  | Where-Object { ($_._create_user -notmatch "system") -and ($_._system_owned -notmatch "true") -and ($_.is_default -notmatch "true") } | Select-Object -ExcludeProperty _create_time, _create_user, _links, _protection, _revision, _schema, _self, _system_owned, children, is_default, is_default, marked_for_delete, origin_site_id, overridden, owner_id, realization_id, relative_path, remote_path, rule_id, unique_id, path
 	$DestinationRules = (Invoke-NSXRequest -Method 'GET' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri "/$dstapipath/api/v1/search/query?query=resource_type:Rule AND parent_path:(*security-policies*)") | Where-Object { ($_._create_user -notmatch "system") -and ($_._system_owned -notmatch "true") -and ($_.is_default -notmatch "true") } | Select-Object -ExcludeProperty _create_time, _create_user, _links, _protection, _revision, _schema, _self, _system_owned, children, is_default, is_default, marked_for_delete, origin_site_id, overridden, owner_id, realization_id, relative_path, remote_path, rule_id, unique_id, path
+	if ($policyFilterOn) {
+		# Selective mode: only the rules of the selected policies (also limits the Project-mode default-service pre-copy below)
+		$SourceRules = @($SourceRules | Where-Object { $policyFilter -ccontains $_.parent_path })
+	}
 
 	# Fetch all source services and context profiles (which carry the _system_owned
 	# property) so the rule-processing loop can detect these and avoid prefixing them,
@@ -2319,6 +2598,11 @@ Function Invoke-CopySecurityPolicies {
 
 		$DestinationPolicies = (Invoke-NSXRequest -Method 'GET' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri "/$dstapipath/api/v1/$(Get-DstScopeBase $Domain.DestinationDomainID -ObjectType 'securitypolicy')/security-policies") | Where-Object { $_.is_default -match "False" -and $_._system_owned -match "False" }
 		$SourcePolicies = (Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/domains/$($Domain.SourceDomainID)/security-policies") | Where-Object { $_.is_default -match "False" -and $_._system_owned -match "False" } | Select-Object -ExcludeProperty _revision, _create_user, _create_time, _protection, _system_owned, overridden, marked_for_delete, owner_id, realization_id, unique_id, parent_path, relative_path, remote_path, connectivity_strategy, default_rule_id, internal_sequence_number, is_default, lock_modified_by, lock_modified_time, logging_enabled, origin_site_id, rule_count, target_type, resource_type
+		if ($policyFilterOn) {
+			# Selective mode: only the selected policies, in source sequence order so their relative order is preserved
+			$SourcePolicies = @($SourcePolicies | Where-Object { $policyFilter -ccontains $_.path } | Sort-Object { [long]$_.sequence_number })
+			Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] [PolicySelect] Domain '$($Domain.SourceDomainID)': $($SourcePolicies.Count) selected security policy(ies) to process.")
+		}
 
 		$lastPolicySequence = ($DestinationPolicies.sequence_number | Measure-Object -Maximum).Maximum
 
@@ -2697,7 +2981,7 @@ Function Invoke-CopySecurityPolicies {
 	
 		# Collect the latest Security Policy data after all copy operations are complete
 		$DestinationPolicies += (Invoke-NSXRequest -Method 'GET' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri "/$dstapipath/api/v1/$(Get-DstScopeBase $Domain.DestinationDomainID -ObjectType 'securitypolicy')/security-policies") | Where-Object { $_.is_default -match "False" -and $_._system_owned -match "False" }
-		$SourcePolicies += (Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/domains/$($Domain.SourceDomainID)/security-policies") | Where-Object { $_.is_default -match "False" -and $_._system_owned -match "False" } | Where-Object { $DestinationPolicies.id -cnotcontains ($prefix + $_.id) }
+		$SourcePolicies += (Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/domains/$($Domain.SourceDomainID)/security-policies") | Where-Object { $_.is_default -match "False" -and $_._system_owned -match "False" } | Where-Object { $DestinationPolicies.id -cnotcontains ($prefix + $_.id) -and (-not $policyFilterOn -or $policyFilter -ccontains $_.path) }
 		
 	}
 	# If any Security Policies remain that have not been successfully copied then print them to screen and create a log entry
@@ -4875,6 +5159,656 @@ Function Get-NsxVersions {
 }
 
 # ---------------------------------------------------------------------------
+# Selective Security Policy migration (menu option 11 -> Select)
+# ---------------------------------------------------------------------------
+
+# Write a [PolicySelect] entry to the log file and optionally to the console.
+Function Write-PolicySelectLog {
+	param (
+		[string]$Message,
+		[ValidateSet('Info', 'Warning', 'Error')][string]$Level = 'Info',
+		[switch]$Console,
+		[string]$Color = ''
+	)
+	Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] [PolicySelect] [" + $Level.ToUpper() + "] " + $Message)
+	if ($Console) {
+		$fg = if ($Color) { $Color } else { switch ($Level) { 'Warning' { 'Yellow' } 'Error' { 'Red' } default { 'Cyan' } } }
+		Write-Host $Message -ForegroundColor $fg
+	}
+}
+
+# Return the last segment of an NSX policy path (the object ID).
+Function Get-PathLeafId {
+	param ([string]$Path)
+	return ($Path -split '/')[-1]
+}
+
+# Collect the selectable (non-default, non-system) source Security Policies across all mapped domains.
+Function Get-SecurityPolicyCatalog {
+	$catOrder = @{ 'Ethernet' = 0; 'Emergency' = 1; 'Infrastructure' = 2; 'Environment' = 3; 'Application' = 4 }
+	$rows = [System.Collections.Generic.List[object]]::new()
+	foreach ($Domain in $DomainMap) {
+		if (-not $Domain) { continue }
+		$srcPols = (Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/domains/$($Domain.SourceDomainID)/security-policies") | Where-Object { $_.is_default -match "False" -and $_._system_owned -match "False" }
+		$dstPols = (Invoke-NSXRequest -Method 'GET' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri "/$dstapipath/api/v1/$(Get-DstScopeBase $Domain.DestinationDomainID -ObjectType 'securitypolicy')/security-policies") | Where-Object { $_.is_default -match "False" -and $_._system_owned -match "False" }
+		$dstIds = @($dstPols | ForEach-Object { $_.id })
+		foreach ($p in @($srcPols)) {
+			if (-not $p) { continue }
+			$atDest = if ($dstIds -ccontains ($Prefix + $p.id)) { if ($Prefix) { 'Yes (prefixed)' } else { 'Yes' } } else { 'No' }
+			$modified = if ($p._last_modified_time) { (Get-Date "1970-01-01T00:00:00Z").AddMilliseconds([long]$p._last_modified_time).ToLocalTime().ToString("yyyy-MM-dd HH:mm") } else { '' }
+			$rows.Add([PSCustomObject][ordered]@{
+					Index         = 0
+					Domain        = $Domain.SourceDomainID
+					Category      = $p.category
+					Sequence      = [long]$p.sequence_number
+					Name          = $p.display_name
+					Id            = $p.id
+					Rules         = $p.rule_count
+					Scope         = ((@($p.scope) | Where-Object { $_ } | ForEach-Object { Get-PathLeafId $_ }) -join ', ')
+					AtDestination = $atDest
+					LastModified  = $modified
+					Path          = $p.path
+					ScopeRefs     = @($p.scope)
+				})
+		}
+	}
+	$sorted = @($rows | Sort-Object @{ Expression = { if ($catOrder.ContainsKey([string]$_.Category)) { $catOrder[[string]$_.Category] } else { 9 } } }, Sequence, Name)
+	for ($i = 0; $i -lt $sorted.Count; $i++) { $sorted[$i].Index = $i + 1 }
+	return , $sorted
+}
+
+# Let the user choose which Security Policies to migrate.
+# Order of precedence: -SecurityPolicyNames / -SecurityPolicyFile, Out-GridView, numbered console list.
+# Returns @{ Method = '...'; Policies = @(catalog rows) }, or $null if cancelled / nothing selected.
+Function Select-SecurityPolicies {
+	Write-Host "Collecting Security Policies from the source..." -ForegroundColor Cyan
+	$catalog = Get-SecurityPolicyCatalog
+	if ($catalog.Count -eq 0) {
+		Write-PolicySelectLog -Message "No user-created Security Policies were found at the source for the mapped domain(s)." -Level Warning -Console
+		return $null
+	}
+	Write-PolicySelectLog -Message "$($catalog.Count) selectable Security Policy(ies) found at the source."
+
+	$method = $null
+	$picked = @()
+
+	# 1. Parameter / file input
+	$requested = [System.Collections.Generic.List[string]]::new()
+	if ($SecurityPolicyNames) { foreach ($n in $SecurityPolicyNames) { if ("$n".Trim()) { $requested.Add("$n".Trim()) } } }
+	if ($SecurityPolicyFile) {
+		if (Test-Path -PathType Leaf $SecurityPolicyFile) {
+			foreach ($line in (Get-Content -Path $SecurityPolicyFile)) {
+				$entry = "$line".Trim()
+				if ($entry -and -not $entry.StartsWith('#')) { $requested.Add($entry) }
+			}
+		}
+		else {
+			Write-PolicySelectLog -Message "Security Policy file '$SecurityPolicyFile' was not found." -Level Error -Console
+			return $null
+		}
+	}
+	if ($requested.Count -gt 0) {
+		$method = if ($SecurityPolicyFile) { "File ($SecurityPolicyFile)" } else { 'Parameter (-SecurityPolicyNames)' }
+		$matchedList = [System.Collections.Generic.List[object]]::new()
+		foreach ($entry in $requested) {
+			$found = @($catalog | Where-Object { $_.Name -ieq $entry -or $_.Id -ieq $entry })
+			if ($found.Count -eq 0) {
+				Write-PolicySelectLog -Message "No source Security Policy matches '$entry' (by name or ID). It will be ignored." -Level Warning -Console
+			}
+			else {
+				if (@($found | Select-Object -ExpandProperty Domain -Unique).Count -gt 1) {
+					Write-PolicySelectLog -Message "'$entry' matches policies in more than one domain ($((@($found.Domain) | Select-Object -Unique) -join ', ')); all matches are selected." -Level Warning -Console
+				}
+				foreach ($f in $found) { $matchedList.Add($f) }
+			}
+		}
+		$picked = @($matchedList)
+	}
+	else {
+		# 2. Out-GridView (Windows desktop sessions)
+		$gridAvailable = $IsWindows -and [Environment]::UserInteractive -and (Get-Command Out-GridView -ErrorAction SilentlyContinue)
+		$gridDone = $false
+		if ($gridAvailable) {
+			Try {
+				Write-Host "A selection window has opened. Select one or more Security Policies (Ctrl/Shift-click) and click OK. Cancel returns to the menu." -ForegroundColor Cyan
+				$gridSel = $catalog | Select-Object Index, Domain, Category, Sequence, Name, Id, Rules, Scope, AtDestination, LastModified | Out-GridView -Title "vDefend Migrator - Select Security Policies to migrate (dependencies are included automatically)" -OutputMode Multiple
+				$gridDone = $true
+				$method = 'Interactive (grid)'
+				$selIdx = @($gridSel | ForEach-Object { $_.Index })
+				$picked = @($catalog | Where-Object { $selIdx -contains $_.Index })
+			}
+			Catch {
+				Write-PolicySelectLog -Message "Out-GridView is not available in this session ($($_.Exception.Message)); using the console list instead." -Level Warning -Console
+			}
+		}
+		# 3. Console list
+		if (-not $gridDone) {
+			$method = 'Interactive (console)'
+			$filter = ''
+			$done = $false
+			while (-not $done) {
+				$view = if ($filter) { @($catalog | Where-Object { "$($_.Name) $($_.Category) $($_.Domain) $($_.Id)" -like "*$filter*" }) } else { $catalog }
+				Write-Host
+				if ($filter) { Write-Host "Filter: '$filter' ($($view.Count) of $($catalog.Count) shown)" -ForegroundColor DarkCyan }
+				$view | Format-Table Index, Domain, Category, Sequence, Name, Rules, AtDestination -AutoSize | Out-Host
+				Write-Host "Enter numbers/ranges (e.g. 1,3,7-12), 'all' for every policy listed, '/text' to filter, '/' to clear the filter, or 'c' to cancel." -ForegroundColor Yellow
+				$userInput = "$(Read-Host 'Selection')".Trim()
+				if (-not $userInput) { continue }
+				if ($userInput -ieq 'c') { $picked = @(); $done = $true; continue }
+				if ($userInput -eq '/') { $filter = ''; continue }
+				if ($userInput.StartsWith('/')) { $filter = $userInput.Substring(1).Trim(); continue }
+				if ($userInput -ieq 'all') { $picked = @($view); $done = $true; continue }
+				$indexes = [System.Collections.Generic.List[int]]::new()
+				$valid = $true
+				foreach ($token in ($userInput -split ',')) {
+					$t = $token.Trim()
+					if ($t -match '^\d+$') { $indexes.Add([int]$t) }
+					elseif ($t -match '^(\d+)\s*-\s*(\d+)$') {
+						$a = [int]$Matches[1]; $b = [int]$Matches[2]
+						if ($a -gt $b) { $a, $b = $b, $a }
+						for ($x = $a; $x -le $b; $x++) { $indexes.Add($x) }
+					}
+					elseif ($t) { $valid = $false }
+				}
+				$outOfRange = @($indexes | Where-Object { $_ -lt 1 -or $_ -gt $catalog.Count })
+				if (-not $valid -or $outOfRange.Count -gt 0 -or $indexes.Count -eq 0) {
+					Write-Host "Invalid selection '$userInput'. Use numbers between 1 and $($catalog.Count), ranges like 3-7, 'all', '/text' or 'c'." -ForegroundColor Red
+					continue
+				}
+				$picked = @($catalog | Where-Object { $indexes -contains $_.Index })
+				$done = $true
+			}
+		}
+	}
+
+	$picked = @($picked | Sort-Object Index -Unique)
+	if ($picked.Count -eq 0) {
+		Write-PolicySelectLog -Message "No Security Policies selected ($method). Nothing will be migrated." -Level Warning -Console
+		return $null
+	}
+	Write-PolicySelectLog -Message "$($picked.Count) Security Policy(ies) selected via $($method):"
+	foreach ($p in $picked) { Write-PolicySelectLog -Message "  Selected: [$($p.Domain)] '$($p.Name)' (ID: $($p.Id), Category: $($p.Category), Rules: $($p.Rules))" }
+	return [PSCustomObject]@{ Method = $method; Policies = $picked }
+}
+
+# Work out every object the selected policies depend on, including nested groups/services.
+Function Resolve-PolicyDependencies {
+	param ([object[]]$Policies)
+
+	Write-PolicySelectLog -Message "Resolving dependencies for $($Policies.Count) selected Security Policy(ies)..." -Console
+
+	$ord = [System.StringComparer]::Ordinal
+	$customKeys = @('CUSTOM_URL', 'DOMAIN_NAME')
+
+	# ---- Load source data once, indexed by path / id -----------------------------------------
+	$groupsByPath = [System.Collections.Generic.Dictionary[string, object]]::new($ord)
+	$mappedSrcDomains = @{}
+	foreach ($Domain in $DomainMap) {
+		if (-not $Domain) { continue }
+		$mappedSrcDomains[$Domain.SourceDomainID] = $Domain.DestinationDomainID
+		foreach ($g in @(Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/domains/$($Domain.SourceDomainID)/groups")) {
+			if ($g -and $g.path) { $groupsByPath[$g.path] = $g }
+		}
+	}
+	$svcById = [System.Collections.Generic.Dictionary[string, object]]::new($ord)
+	foreach ($s in @(Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/services")) { if ($s -and $s.id) { $svcById[$s.id] = $s } }
+	$profById = [System.Collections.Generic.Dictionary[string, object]]::new($ord)
+	foreach ($cp in @(Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/context-profiles/")) { if ($cp -and $cp.id) { $profById[$cp.id] = $cp } }
+	$srcCustomAttrs = @{ CUSTOM_URL = @(); DOMAIN_NAME = @() }
+	foreach ($a in @((Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/$srcinfrapath/context-profiles/attributes?attribute_source=CUSTOM").attributes)) {
+		if ($a -and $customKeys -contains $a.key) { $srcCustomAttrs[$a.key] += @($a.value) }
+	}
+	$selectedPaths = @($Policies | ForEach-Object { $_.Path })
+	$allRules = @(Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1/search/query?query=resource_type:Rule AND parent_path:(*security-policies*)") | Where-Object { $_ -and $selectedPaths -ccontains $_.parent_path }
+
+	# ---- Destination lookups used for the [new] / [exists] preview ---------------------------
+	$dstGroupIds = @{}
+	foreach ($Domain in $DomainMap) {
+		if (-not $Domain) { continue }
+		$dstGroupIds[$Domain.SourceDomainID] = [System.Collections.Generic.HashSet[string]]::new([string[]]@((Invoke-NSXRequest -Method 'GET' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri "/$dstapipath/api/v1/$(Get-DstScopeBase $Domain.DestinationDomainID)/groups") | Where-Object { $_ } | ForEach-Object { [string]$_.id }), $ord)
+	}
+	$dstSvcIds = [System.Collections.Generic.HashSet[string]]::new([string[]]@((Invoke-NSXRequest -Method 'GET' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri "/$dstapipath/api/v1/$dstinfrapath/services") | Where-Object { $_ } | ForEach-Object { [string]$_.id }), $ord)
+	$dstProfIds = [System.Collections.Generic.HashSet[string]]::new([string[]]@((Invoke-NSXRequest -Method 'GET' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri "/$dstapipath/api/v1/$dstinfrapath/context-profiles/") | Where-Object { $_ } | ForEach-Object { [string]$_.id }), $ord)
+	$dstAttrValues = @()
+	foreach ($a in @((Invoke-NSXRequest -Method 'GET' -NsxManager $DestinationNsxManager -Username $DestinationUsername -Password $DestinationPassword -Uri "/$dstapipath/api/v1/$dstinfrapath/context-profiles/attributes?attribute_source=CUSTOM").attributes)) {
+		if ($a -and $customKeys -contains $a.key) { $dstAttrValues += @($a.value | ForEach-Object { "$($a.key)|$_" }) }
+	}
+	$sharedScope = ($script:DestMode -eq 'project' -or $script:DestMode -eq 'vpc')
+
+	# ---- Result collections ------------------------------------------------------------------
+	$groupOrder = [System.Collections.Generic.List[string]]::new()
+	$groupDone = [System.Collections.Generic.HashSet[string]]::new($ord)
+	$svcOrder = [System.Collections.Generic.List[string]]::new()
+	$svcDone = [System.Collections.Generic.HashSet[string]]::new($ord)
+	$sysSvc = [System.Collections.Generic.List[string]]::new()
+	$profOrder = [System.Collections.Generic.List[string]]::new()
+	$attrs = @{ CUSTOM_URL = [System.Collections.Generic.List[string]]::new(); DOMAIN_NAME = [System.Collections.Generic.List[string]]::new() }
+	$edges = [System.Collections.Generic.List[object]]::new()
+	$unresolved = [System.Collections.Generic.List[object]]::new()
+	$excluded = [System.Collections.Generic.List[object]]::new()
+	$notes = [System.Collections.Generic.List[object]]::new()
+	$noteKeys = [System.Collections.Generic.HashSet[string]]::new()
+	$requiredBy = @{}
+	$policyDeps = @{}
+
+	# Helpers (nested functions share this function's variables)
+	function Add-DepNote([string]$sev, [string]$type, [string]$name, [string]$msg) {
+		if ($noteKeys.Add("$sev|$type|$name|$msg")) {
+			$notes.Add([PSCustomObject]@{ Severity = $sev; ObjectType = $type; Name = $name; Message = $msg })
+			$lvl = if ($sev -eq 'Info') { 'Info' } else { 'Warning' }
+			Write-PolicySelectLog -Message "$type '$name': $msg" -Level $lvl
+		}
+	}
+	function Add-Required([string]$key, [string]$pol) {
+		if (-not $requiredBy.ContainsKey($key)) { $requiredBy[$key] = [System.Collections.Generic.HashSet[string]]::new() }
+		[void]$requiredBy[$key].Add($pol)
+	}
+	function Add-PolicyDep([string]$polPath, [string]$type, [string]$name, [bool]$copied) {
+		if (-not $policyDeps.ContainsKey($polPath)) { $policyDeps[$polPath] = [System.Collections.Generic.List[object]]::new() }
+		$policyDeps[$polPath].Add([PSCustomObject]@{ ObjectType = $type; SourceName = $name; Copied = $copied })
+	}
+	function Add-Edge($pol, [string]$type, [string]$name, [string]$path, [string]$parent, [int]$depth, [string]$exists, [string]$kind) {
+		$edges.Add([PSCustomObject]@{
+				SelectedPolicy      = $pol.Name
+				SelectedPolicyPath  = $pol.Path
+				ObjectType          = $type
+				Kind                = $kind
+				SourceName          = $name
+				SourcePath          = $path
+				Parent              = $parent
+				Depth               = $depth
+				ExistsAtDestination = $exists
+			})
+	}
+	function Add-Unresolved($pol, [string]$type, [string]$ref, [string]$parent, [string]$reason, [string]$action) {
+		if (-not ($unresolved | Where-Object { $_.Reference -ceq $ref -and $_.ReferencedBy -eq "$($pol.Name) > $parent" })) {
+			$unresolved.Add([PSCustomObject]@{ ObjectType = $type; Reference = $ref; ReferencedBy = "$($pol.Name) > $parent"; Reason = $reason; RecommendedAction = $action })
+			Write-PolicySelectLog -Message "Unresolved $type reference '$ref' (referenced by $($pol.Name) > $parent): $reason" -Level Warning
+		}
+		Add-DepNote 'Warning' $type $ref "Referenced by policy '$($pol.Name)' ($parent) but $reason $action"
+	}
+
+	function Resolve-Group($pol, [string]$path, [string]$parent, [int]$depth, [System.Collections.Generic.HashSet[string]]$stack) {
+		if ($depth -gt 50) { Add-DepNote 'Warning' 'Group' $path 'Nesting deeper than 50 levels; stopped resolving below this group.'; return }
+		if ($stack.Contains($path)) {
+			Add-DepNote 'Warning' 'Group' (Get-PathLeafId $path) "Circular group nesting detected ($parent). The cycle was not followed."
+			return
+		}
+		$g = $null
+		if ($groupsByPath.ContainsKey($path)) { $g = $groupsByPath[$path] }
+		if (-not $g) {
+			$srcDom = if ($path -match '/domains/([^/]+)/groups/') { $Matches[1] } else { '' }
+			if ($srcDom -and -not $mappedSrcDomains.ContainsKey($srcDom)) {
+				$probe = Invoke-NSXRequest -Method 'GET' -NsxManager $SourceNsxManager -Username $SourceUsername -Password $SourcePassword -Uri "/$srcapipath/api/v1$path" -PassThruError
+				if ($probe -and -not $probe.IsError -and $probe.id) {
+					Add-Unresolved $pol 'Group' $path $parent "is in source domain '$srcDom', which is not in the Domain Map." "Add a mapping for '$srcDom' (menu option 24) and re-run."
+					return
+				}
+			}
+			Add-Unresolved $pol 'Group' $path $parent 'was not found at the source.' 'Verify the reference at the source; the policy may be rejected by the destination.'
+			return
+		}
+		$srcDom = if ($path -match '/domains/([^/]+)/groups/') { $Matches[1] } else { '' }
+		$isSystem = ($g._system_owned -match 'True' -or $g._create_user -match 'system')
+		$expectedId = if ($isSystem) { $g.id } else { $Prefix + $g.id }
+		$exists = if ($dstGroupIds.ContainsKey($srcDom) -and $dstGroupIds[$srcDom].Contains($expectedId)) { 'Yes' } else { 'No' }
+		$kind = if ($isSystem) { 'System (not migrated)' } elseif ($depth -gt 1) { 'Nested' } else { 'Direct' }
+		Add-Edge $pol 'Group' $g.display_name $path $parent $depth $exists $kind
+		Add-Required "Group|$($g.display_name)" $pol.Name
+		if ($isSystem) {
+			if (-not ($excluded | Where-Object { $_.SourcePath -ceq $path })) {
+				$excluded.Add([PSCustomObject]@{ ObjectType = 'Group'; SourceName = $g.display_name; SourcePath = $path; ReferencedBy = "$($pol.Name) > $parent"; ExistsAtDestination = $exists })
+				$sysMsg = "System-created group referenced by policy '$($pol.Name)'. System objects are not migrated."
+				if ($exists -eq 'No') { Add-DepNote 'Warning' 'Group' $g.display_name "$sysMsg It does NOT exist at the destination, so the policy may be rejected." }
+				else { Add-DepNote 'Info' 'Group' $g.display_name "$sysMsg It already exists at the destination." }
+			}
+			return
+		}
+		Add-PolicyDep $pol.Path 'Group' $g.display_name $true
+		[void]$stack.Add($path)
+		foreach ($expr in @($g.expression)) {
+			if ($expr.resource_type -ne 'PathExpression') { continue }
+			foreach ($child in @($expr.paths)) {
+				if (-not $child) { continue }
+				if ($child -match '/groups/') {
+					Resolve-Group $pol $child "Group '$($g.display_name)'" ($depth + 1) $stack
+				}
+				else {
+					Add-DepNote 'Info' 'Group' $g.display_name "Has static path member '$child'. Segments, segment ports and other infrastructure objects are not migrated by this tool; make sure it exists at the destination."
+				}
+			}
+		}
+		[void]$stack.Remove($path)
+		if ($groupDone.Add($path)) { $groupOrder.Add($path) }   # post-order: nested children are always added first
+	}
+
+	function Resolve-Service($pol, [string]$id, [string]$parent, [int]$depth, [System.Collections.Generic.HashSet[string]]$stack) {
+		if ($depth -gt 50) { return }
+		if ($stack.Contains($id)) { Add-DepNote 'Warning' 'Service' $id "Circular service nesting detected ($parent). The cycle was not followed."; return }
+		$s = $null
+		if ($svcById.ContainsKey($id)) { $s = $svcById[$id] }
+		if (-not $s) {
+			Add-Unresolved $pol 'Service' $id $parent 'was not found at the source.' 'Verify the reference at the source; the policy may be rejected by the destination.'
+			return
+		}
+		$isSystem = ($s._system_owned -match 'True')
+		$isDefault = ($s.is_default -eq $true)
+		if ($isSystem) {
+			$exists = if ($dstSvcIds.Contains($id) -or ($sharedScope -and (Get-DefaultScopeSystemServiceIds) -ccontains $id)) { 'Yes' } else { 'No' }
+			Add-Edge $pol 'Service' $s.display_name $s.path $parent $depth $exists 'System'
+			Add-Required "Service|$($s.display_name)" $pol.Name
+			if (-not $sysSvc.Contains($id)) { $sysSvc.Add($id) }
+			return
+		}
+		if ($isDefault) {
+			$expected = if ($script:DestMode -eq 'project') { $Prefix + $id } else { $id }
+			$exists = if ($dstSvcIds.Contains($expected)) { 'Yes' } else { 'No' }
+			Add-Edge $pol 'Service' $s.display_name $s.path $parent $depth $exists 'Default'
+			Add-Required "Service|$($s.display_name)" $pol.Name
+			return
+		}
+		$exists = if ($dstSvcIds.Contains($Prefix + $id)) { 'Yes' } else { 'No' }
+		Add-Edge $pol 'Service' $s.display_name $s.path $parent $depth $exists $(if ($depth -gt 1) { 'Nested' } else { 'Direct' })
+		Add-Required "Service|$($s.display_name)" $pol.Name
+		Add-PolicyDep $pol.Path 'Service' $s.display_name $true
+		[void]$stack.Add($id)
+		foreach ($entry in @($s.service_entries)) {
+			if ($entry.nested_service_path) {
+				Resolve-Service $pol (Get-PathLeafId $entry.nested_service_path) "Service '$($s.display_name)'" ($depth + 1) $stack
+			}
+		}
+		[void]$stack.Remove($id)
+		if ($svcDone.Add($id)) { $svcOrder.Add($id) }
+	}
+
+	function Resolve-Profile($pol, [string]$id, [string]$parent) {
+		$cp = $null
+		if ($profById.ContainsKey($id)) { $cp = $profById[$id] }
+		if (-not $cp) {
+			Add-Unresolved $pol 'Context Profile' $id $parent 'was not found at the source.' 'Verify the reference at the source; the policy may be rejected by the destination.'
+			return
+		}
+		if ($cp._system_owned -match 'True') {
+			Add-Edge $pol 'Context Profile' $cp.display_name $cp.path $parent 1 'Yes' 'System'
+			Add-Required "Context Profile|$($cp.display_name)" $pol.Name
+			return
+		}
+		$exists = if ($dstProfIds.Contains($Prefix + $id)) { 'Yes' } else { 'No' }
+		Add-Edge $pol 'Context Profile' $cp.display_name $cp.path $parent 1 $exists 'Direct'
+		Add-Required "Context Profile|$($cp.display_name)" $pol.Name
+		Add-PolicyDep $pol.Path 'Context Profile' $cp.display_name $true
+		if (-not $profOrder.Contains($id)) { $profOrder.Add($id) }
+		foreach ($attr in @($cp.attributes)) {
+			if ($customKeys -notcontains $attr.key) { continue }
+			foreach ($v in @($attr.value)) {
+				if (-not $v -or $srcCustomAttrs[$attr.key] -notcontains $v) { continue }   # only custom (user-defined) values
+				$attrName = "$($attr.key): $v"
+				$attrExists = if ($dstAttrValues -contains "$($attr.key)|$v") { 'Yes' } else { 'No' }
+				Add-Edge $pol 'Custom Attribute' $attrName '' "Context Profile '$($cp.display_name)'" 2 $attrExists 'Nested'
+				Add-Required "Custom Attribute|$attrName" $pol.Name
+				Add-PolicyDep $pol.Path 'Custom Attribute' $attrName $true
+				if (-not $attrs[$attr.key].Contains($v)) { $attrs[$attr.key].Add($v) }
+			}
+		}
+	}
+
+	# ---- Walk every selected policy ----------------------------------------------------------
+	foreach ($pol in $Policies) {
+		Add-Required "Security Policy|$($pol.Name)" '(selected)'
+		foreach ($ref in @($pol.ScopeRefs)) {
+			if ($ref -and $ref -match '/groups/') { Resolve-Group $pol $ref 'Policy scope (Applied To)' 1 ([System.Collections.Generic.HashSet[string]]::new($ord)) }
+		}
+		$polRules = @($allRules | Where-Object { $_.parent_path -ceq $pol.Path })
+		Write-PolicySelectLog -Message "Policy '$($pol.Name)': $($polRules.Count) rule(s) to scan."
+		foreach ($rule in $polRules) {
+			$ruleLabel = "Rule '$($rule.display_name)'"
+			foreach ($pair in @(@('source_groups', 'source'), @('destination_groups', 'destination'), @('scope', 'applied to'))) {
+				foreach ($ref in @($rule.($pair[0]))) {
+					if ($ref -and $ref -match '/groups/') { Resolve-Group $pol $ref "$ruleLabel ($($pair[1]))" 1 ([System.Collections.Generic.HashSet[string]]::new($ord)) }
+				}
+			}
+			foreach ($ref in @($rule.services)) {
+				if ($ref -and $ref -match '/services/') { Resolve-Service $pol (Get-PathLeafId $ref) $ruleLabel 1 ([System.Collections.Generic.HashSet[string]]::new($ord)) }
+			}
+			foreach ($ref in @($rule.profiles)) {
+				if ($ref -and $ref -match '/context-profiles/') { Resolve-Profile $pol (Get-PathLeafId $ref) $ruleLabel }
+			}
+		}
+	}
+
+	# Log the dependency chains
+	foreach ($e in $edges) {
+		Write-PolicySelectLog -Message ("  Dependency: {0} '{1}' [{2}] <- {3} <- policy '{4}' (exists at destination: {5})" -f $e.ObjectType, $e.SourceName, $e.Kind, $e.Parent, $e.SelectedPolicy, $e.ExistsAtDestination)
+	}
+
+	$result = [PSCustomObject]@{
+		GroupPaths       = [string[]]$groupOrder.ToArray()
+		ServiceIds       = [string[]]$svcOrder.ToArray()
+		SystemServiceIds = [string[]]$sysSvc.ToArray()
+		ProfileIds       = [string[]]$profOrder.ToArray()
+		Attributes       = @{ CUSTOM_URL = [string[]]$attrs['CUSTOM_URL'].ToArray(); DOMAIN_NAME = [string[]]$attrs['DOMAIN_NAME'].ToArray() }
+		Edges            = $edges
+		Unresolved       = $unresolved
+		ExcludedSystem   = $excluded
+		Notes            = $notes
+		RequiredBy       = $requiredBy
+		PolicyDeps       = $policyDeps
+	}
+	$nestedGroups = @($edges | Where-Object { $_.ObjectType -eq 'Group' -and $_.Kind -eq 'Nested' } | Select-Object -ExpandProperty SourcePath -Unique).Count
+	$nestedSvcs = @($edges | Where-Object { $_.ObjectType -eq 'Service' -and $_.Kind -eq 'Nested' } | Select-Object -ExpandProperty SourcePath -Unique).Count
+	$attrCount = $result.Attributes['CUSTOM_URL'].Count + $result.Attributes['DOMAIN_NAME'].Count
+	Write-PolicySelectLog -Message "Dependency resolution complete: $($result.GroupPaths.Count) group(s) ($nestedGroups nested), $($result.ServiceIds.Count) custom service(s) ($nestedSvcs nested), $($result.SystemServiceIds.Count) system service(s), $($result.ProfileIds.Count) context profile(s), $attrCount custom attribute(s); $($unresolved.Count) unresolved, $($excluded.Count) system object(s) excluded."
+	return $result
+}
+
+# Write the dependency edges to CSV (retrying while the file is open).
+Function Export-PolicyDependencyCsv {
+	param ($Dependencies)
+	if (-not $Dependencies.Edges -or $Dependencies.Edges.Count -eq 0) { return }
+	$rows = $Dependencies.Edges | Select-Object SelectedPolicy, ObjectType, Kind, SourceName, SourcePath, Parent, Depth, ExistsAtDestination
+	$exportsuceeds = $false
+	Do {
+		Try {
+			$rows | Export-Csv -Path $PolicyDependencyOutput -NoTypeInformation
+			$exportsuceeds = $true
+		}
+		Catch [System.IO.IOException] {
+			Write-Host "Error! The $PolicyDependencyOutput file is open. Please close the file. Hit enter to resume the script AFTER the file is closed." -ForegroundColor Yellow
+			Read-Host
+		}
+		Catch {
+			Write-Host "An error occurred while attempting to write to $PolicyDependencyOutput. Resolve this issue before continuing." -ForegroundColor Red
+			Read-Host
+		}
+	} Until ($exportsuceeds)
+	Write-PolicySelectLog -Message "Dependency report exported to $PolicyDependencyOutput" -Console -Color Green
+}
+
+# Show the selected policies with their dependency tree and ask for confirmation. Returns $true to proceed.
+Function Show-PolicyDependencyPreview {
+	param ($Selection, $Dependencies)
+	$pols = @($Selection.Policies)
+	$edges = @($Dependencies.Edges)
+	$maxTreeLines = 400
+
+	Write-Host
+	Write-Host "================ Selected Security Policies & Dependencies ================" -ForegroundColor Green
+	if ($edges.Count -gt $maxTreeLines) {
+		Write-Host "($($edges.Count) dependency entries - showing a per-policy summary only. The full tree is in $PolicyDependencyOutput.)" -ForegroundColor DarkGray
+	}
+	foreach ($p in $pols) {
+		$pe = @($edges | Where-Object { $_.SelectedPolicyPath -ceq $p.Path })
+		$statusTag = if ($p.AtDestination -like 'Yes*') { '[exists - sync checked]' } else { '[new]' }
+		Write-Host
+		Write-Host "Policy: [$($p.Domain)] $($p.Name)  ($($p.Category), $($p.Rules) rule(s)) $statusTag" -ForegroundColor Cyan
+		if ($edges.Count -gt $maxTreeLines) {
+			foreach ($t in ($pe | Group-Object ObjectType)) { Write-Host "    $($t.Name): $(@($t.Group | Select-Object -ExpandProperty SourceName -Unique).Count)" -ForegroundColor White }
+			continue
+		}
+		if ($pe.Count -eq 0) { Write-Host "    (no group, service or profile dependencies)" -ForegroundColor DarkGray }
+		$shown = [System.Collections.Generic.HashSet[string]]::new()
+		foreach ($e in $pe) {
+			$lineKey = "$($e.ObjectType)|$($e.SourceName)|$($e.Parent)"
+			if (-not $shown.Add($lineKey)) { continue }
+			$indent = '    ' + ('  ' * ([math]::Max(0, $e.Depth - 1)))
+			$arrow = if ($e.Depth -gt 1) { '└─ ' } else { '' }
+			if ($e.Kind -like 'System*' -or $e.Kind -eq 'Default') {
+				$tag = if ($e.ExistsAtDestination -eq 'Yes') { '[system - referenced]' } else { '[system - MISSING at destination]' }
+				$color = if ($e.ExistsAtDestination -eq 'Yes') { 'DarkGray' } else { 'Yellow' }
+			}
+			elseif ($e.ExistsAtDestination -eq 'Yes') { $tag = '[exists - sync checked]'; $color = 'DarkCyan' }
+			else { $tag = '[new]'; $color = 'Green' }
+			$via = if ($e.Depth -eq 1) { "  <- $($e.Parent)" } else { '' }
+			Write-Host "$indent$arrow$($e.ObjectType): $($e.SourceName) $tag$via" -ForegroundColor $color
+		}
+	}
+
+	# Totals
+	$uniq = @($edges | Where-Object { $_.Kind -notlike 'System*' -and $_.Kind -ne 'Default' } | Sort-Object ObjectType, SourceName -Unique)
+	$newCount = @($uniq | Where-Object { $_.ExistsAtDestination -ne 'Yes' }).Count
+	$existCount = @($uniq | Where-Object { $_.ExistsAtDestination -eq 'Yes' }).Count
+	$nestedGroups = @($edges | Where-Object { $_.ObjectType -eq 'Group' -and $_.Kind -eq 'Nested' } | Select-Object -ExpandProperty SourcePath -Unique).Count
+	$nestedSvcs = @($edges | Where-Object { $_.ObjectType -eq 'Service' -and $_.Kind -eq 'Nested' } | Select-Object -ExpandProperty SourcePath -Unique).Count
+	$attrCount = $Dependencies.Attributes['CUSTOM_URL'].Count + $Dependencies.Attributes['DOMAIN_NAME'].Count
+	$summary = "$($pols.Count) polic(ies) -> $($Dependencies.GroupPaths.Count) group(s) ($nestedGroups nested), $($Dependencies.ServiceIds.Count) service(s) ($nestedSvcs nested), $($Dependencies.SystemServiceIds.Count) system service(s), $($Dependencies.ProfileIds.Count) context profile(s), $attrCount custom attribute(s). $newCount new, $existCount already at the destination (sync status will be checked)."
+	Write-Host
+	Write-Host "Summary: $summary" -ForegroundColor Green
+	Write-Host "Sync Mode: $SyncMode$(if ($Prefix) { "  |  Prefix: $Prefix" })" -ForegroundColor DarkGray
+
+	if ($Dependencies.Unresolved.Count -gt 0) {
+		Write-Host
+		Write-Host "Unresolved references ($($Dependencies.Unresolved.Count)) - the affected policies may be rejected by the destination:" -ForegroundColor Yellow
+		foreach ($u in $Dependencies.Unresolved) { Write-Host "  - $($u.ObjectType) '$($u.Reference)' (by $($u.ReferencedBy)): $($u.Reason)" -ForegroundColor Yellow }
+	}
+	$missingSys = @($Dependencies.ExcludedSystem | Where-Object { $_.ExistsAtDestination -ne 'Yes' })
+	if ($missingSys.Count -gt 0) {
+		Write-Host
+		Write-Host "System objects that are referenced but NOT present at the destination ($($missingSys.Count)):" -ForegroundColor Yellow
+		foreach ($m in $missingSys) { Write-Host "  - $($m.ObjectType) '$($m.SourceName)' (by $($m.ReferencedBy))" -ForegroundColor Yellow }
+	}
+	Write-Host "============================================================================" -ForegroundColor Green
+
+	Export-PolicyDependencyCsv -Dependencies $Dependencies
+
+	$answer = "$(Read-Host 'Proceed with migrating the selected Security Policies and their dependencies? [Y/N]')".Trim()
+	$proceed = $answer -match '^[Yy]'
+	Write-PolicySelectLog -Message "Preview summary: $summary User response: '$answer' ($(if ($proceed) { 'proceeding' } else { 'cancelled' }))."
+	return $proceed
+}
+
+# Migrate the selected policies: dependencies first (children before parents), then the policies themselves.
+Function Invoke-CopySelectedSecurityPolicies {
+	param ($Selection, $Dependencies)
+
+	$pols = @($Selection.Policies)
+	$resultStart = $script:MigrationResults.Count
+	$selEntry = [PSCustomObject]@{
+		Run          = $script:CurrentRun
+		Action       = $script:CurrentAction
+		Method       = $Selection.Method
+		Started      = Get-Date
+		Finished     = $null
+		Policies     = $pols
+		Dependencies = $Dependencies
+		Skipped      = [System.Collections.Generic.List[object]]::new()
+	}
+	$script:PolicySelections.Add($selEntry)
+
+	Write-PolicySelectLog -Message "Starting selective migration of $($pols.Count) Security Policy(ies) (selection: $($Selection.Method); SyncMode: $SyncMode; Prefix: '$Prefix'; Destination mode: $($script:DestMode))." -Console -Color Green
+	foreach ($n in $Dependencies.Notes) { Add-MigrationNote -Severity $n.Severity -ObjectType $n.ObjectType -Name $n.Name -Message $n.Message }
+
+	# Annotate every result recorded during this action with the selected policy (or policies) that required it
+	$map = @{}
+	foreach ($k in $Dependencies.RequiredBy.Keys) { $map[$k] = @($Dependencies.RequiredBy[$k]) }
+	$script:RequiredByMap = $map
+
+	Try {
+		# Phase 1 - Groups (nested children first)
+		if ($Dependencies.GroupPaths.Count -gt 0) {
+			Write-PolicySelectLog -Message "Phase 1/5: Copying $($Dependencies.GroupPaths.Count) required group(s)..." -Console
+			Invoke-CopyGroups -IncludeGroupPaths ([string[]]$Dependencies.GroupPaths)
+		}
+		else { Write-PolicySelectLog -Message "Phase 1/5: No custom groups required - skipped." -Console -Color DarkGray }
+
+		# Phase 2 - Services (nested children first) and referenced system services
+		if (($Dependencies.ServiceIds.Count + $Dependencies.SystemServiceIds.Count) -gt 0) {
+			Write-PolicySelectLog -Message "Phase 2/5: Copying $($Dependencies.ServiceIds.Count) required service(s) and checking $($Dependencies.SystemServiceIds.Count) system service(s)..." -Console
+			$svcIds = if ($Dependencies.ServiceIds.Count -gt 0) { [string[]]$Dependencies.ServiceIds } else { [string[]]::new(0) }
+			$sysIds = if ($Dependencies.SystemServiceIds.Count -gt 0) { [string[]]$Dependencies.SystemServiceIds } else { [string[]]::new(0) }
+			Invoke-CopyServices -IncludeServiceIds $svcIds -IncludeSystemServiceIds $sysIds
+		}
+		else { Write-PolicySelectLog -Message "Phase 2/5: No services required - skipped." -Console -Color DarkGray }
+
+		# Phase 3 - Custom attributes used by the required context profiles
+		$attrCount = $Dependencies.Attributes['CUSTOM_URL'].Count + $Dependencies.Attributes['DOMAIN_NAME'].Count
+		if ($attrCount -gt 0) {
+			Write-PolicySelectLog -Message "Phase 3/5: Copying $attrCount required custom attribute(s)..." -Console
+			Invoke-CopyAttributes -IncludeAttributes $Dependencies.Attributes
+		}
+		else { Write-PolicySelectLog -Message "Phase 3/5: No custom attributes required - skipped." -Console -Color DarkGray }
+
+		# Phase 4 - Context profiles
+		if ($Dependencies.ProfileIds.Count -gt 0) {
+			Write-PolicySelectLog -Message "Phase 4/5: Copying $($Dependencies.ProfileIds.Count) required context profile(s)..." -Console
+			Invoke-CopyContextProfiles -IncludeProfileIds ([string[]]$Dependencies.ProfileIds)
+		}
+		else { Write-PolicySelectLog -Message "Phase 4/5: No custom context profiles required - skipped." -Console -Color DarkGray }
+
+		# Pre-check - skip any policy whose dependency failed or was skipped (it would be rejected by NSX)
+		$latest = @{}
+		foreach ($r in @($script:MigrationResults | Select-Object -Skip $resultStart)) {
+			$t = if ($r.ObjectType -like 'Service (*') { 'Service' } else { $r.ObjectType }
+			$latest["$t|$($r.SourceName)"] = $r
+		}
+		$skipPaths = [System.Collections.Generic.List[string]]::new()
+		foreach ($p in $pols) {
+			$failedDeps = @()
+			if ($Dependencies.PolicyDeps.ContainsKey($p.Path)) {
+				foreach ($d in ($Dependencies.PolicyDeps[$p.Path] | Sort-Object ObjectType, SourceName -Unique)) {
+					$k = "$($d.ObjectType)|$($d.SourceName)"
+					if ($latest.ContainsKey($k) -and $latest[$k].Status -in 'Failed', 'Skipped') {
+						$failedDeps += "$($d.ObjectType) '$($d.SourceName)' ($($latest[$k].Status): $($latest[$k].Detail))"
+					}
+				}
+			}
+			if ($failedDeps.Count -gt 0) {
+				$skipPaths.Add($p.Path)
+				$detail = "Not migrated because a required dependency was not migrated: $($failedDeps -join '; ')"
+				Write-PolicySelectLog -Message "Security Policy '$($p.Name)' skipped. $detail" -Level Error -Console
+				Add-MigrationResult -ObjectType 'Security Policy' -SourceName $p.Name -DestinationName ($Prefix + $p.Name) -Status 'Skipped' -Detail $detail
+				$selEntry.Skipped.Add([PSCustomObject]@{ Policy = $p.Name; Reason = $detail })
+			}
+		}
+
+		# Phase 5 - Security policies and rules
+		$toCopy = @($pols | Where-Object { $skipPaths -cnotcontains $_.Path })
+		if ($toCopy.Count -gt 0) {
+			Write-PolicySelectLog -Message "Phase 5/5: Copying $($toCopy.Count) Security Policy(ies) and their rules$(if ($skipPaths.Count) { " ($($skipPaths.Count) skipped due to failed dependencies)" })..." -Console
+			Invoke-CopySecurityPolicies -IncludePolicyPaths ([string[]]@($pols | ForEach-Object { $_.Path })) -SkipPolicyPaths ([string[]]$skipPaths.ToArray())
+		}
+		else { Write-PolicySelectLog -Message "Phase 5/5: All selected policies were skipped because of failed dependencies." -Level Error -Console }
+	}
+	Finally {
+		$script:RequiredByMap = $null
+		$selEntry.Finished = Get-Date
+	}
+
+	# Final summary
+	$added = @($script:MigrationResults | Select-Object -Skip $resultStart)
+	$polResults = @{}
+	foreach ($r in ($added | Where-Object { $_.ObjectType -eq 'Security Policy' })) { $polResults[$r.SourceName] = $r.Status }
+	$ok = @($pols | Where-Object { $polResults[$_.Name] -in 'Created', 'Updated' }).Count
+	$upToDate = @($pols | Where-Object { $polResults[$_.Name] -eq 'Up To Date' }).Count
+	$drift = @($pols | Where-Object { "$($polResults[$_.Name])" -like 'Drift*' }).Count
+	$skipped = @($pols | Where-Object { $polResults[$_.Name] -eq 'Skipped' }).Count
+	$failed = @($pols | Where-Object { $polResults[$_.Name] -eq 'Failed' -or -not $polResults.ContainsKey($_.Name) }).Count
+	$depFailed = @($added | Where-Object { $_.ObjectType -ne 'Security Policy' -and $_.ObjectType -ne 'Rule' -and $_.Status -in 'Failed', 'Skipped' }).Count
+	$color = if ($failed -or $skipped -or $depFailed) { 'Yellow' } else { 'Green' }
+	Write-PolicySelectLog -Message "Selective migration complete: $($pols.Count) selected -> $ok created/updated, $upToDate up to date, $drift out of sync, $skipped skipped, $failed failed. Dependency objects failed/skipped: $depFailed." -Console -Color $color
+	Write-Host
+}
+
+# ---------------------------------------------------------------------------
 # HTML migration report
 # ---------------------------------------------------------------------------
 
@@ -5027,6 +5961,9 @@ Function New-MigrationReportHtml {
 		'Drift Report (CSV)' = $DriftReportOutput
 		'Group Members (CSV)' = $GrpMemberOutput
 	}
+	if ($script:PolicySelections.Count -gt 0) {
+		$toolInfo['Policy Dependency Report (CSV)'] = $PolicyDependencyOutput
+	}
 
 	$domainRows = [System.Collections.Generic.List[string[]]]::new()
 	foreach ($d in @($DomainMap)) {
@@ -5062,16 +5999,21 @@ Function New-MigrationReportHtml {
 	$resultsHtml = New-Object System.Text.StringBuilder
 	$first = $true
 	$secIdx = 0
+	# The "Required By" column is only shown when a selective Security Policy migration ran this session
+	$showRequiredBy = @($items | Where-Object { $_.RequiredBy }).Count -gt 0
 	foreach ($t in $orderedTypes) {
 		$secIdx++
 		$ti = @($items | Where-Object { $_.ObjectType -eq $t } | Sort-Object SourceName)
 		$rows = [System.Collections.Generic.List[string[]]]::new()
 		foreach ($r in $ti) {
-			$rows.Add([string[]]@(
-					(& $H $r.SourceName), (& $H $r.DestinationName), (Get-StatusBadge $r.Status),
-					(& $H $r.Duplicate), (& $H $r.Detail), (& $H $r.Action), (& $H $r.Time.ToString($fmt)), "$($r.Attempts)"))
+			$cells = [System.Collections.Generic.List[string]]::new()
+			$cells.AddRange([string[]]@((& $H $r.SourceName), (& $H $r.DestinationName), (Get-StatusBadge $r.Status), (& $H $r.Duplicate), (& $H $r.Detail)))
+			if ($showRequiredBy) { $cells.Add((& $H $r.RequiredBy)) }
+			$cells.AddRange([string[]]@((& $H $r.Action), (& $H $r.Time.ToString($fmt)), "$($r.Attempts)"))
+			$rows.Add($cells.ToArray())
 		}
-		$tbl = ConvertTo-ReportTable -Id "results-tbl-$secIdx" -Headers @('Source Name', 'Destination Name', 'Status', 'Duplicate', 'Detail', 'Action', 'Time', 'Attempts') -Rows $rows
+		$resultHeaders = if ($showRequiredBy) { @('Source Name', 'Destination Name', 'Status', 'Duplicate', 'Detail', 'Required By', 'Action', 'Time', 'Attempts') } else { @('Source Name', 'Destination Name', 'Status', 'Duplicate', 'Detail', 'Action', 'Time', 'Attempts') }
+		$tbl = ConvertTo-ReportTable -Id "results-tbl-$secIdx" -Headers $resultHeaders -Rows $rows
 		$active = if ($first) { ' active' } else { '' }
 		$first = $false
 		[void]$resultsHtml.Append("<div class=`"assessment-section`"><div class=`"assessment-header`" onclick=`"toggleAssessment('R$secIdx')`"><div><span class=`"assessment-title`">$(& $H $t)</span> <span class=`"assessment-count`">$($ti.Count)</span></div><span class=`"toggle-icon$active`" id=`"icon-R$secIdx`">&#9660;</span></div><div class=`"assessment-content$active`" id=`"content-R$secIdx`">$tbl</div></div>")
@@ -5083,7 +6025,10 @@ Function New-MigrationReportHtml {
 	# ---- Issues (Failed / Skipped) -----------------------------------------------------------
 	$issueRows = [System.Collections.Generic.List[string[]]]::new()
 	foreach ($r in ($failedItems | Sort-Object ObjectType, SourceName)) {
-		$action = if ($r.Status -eq 'Skipped') {
+		$action = if ($r.Status -eq 'Skipped' -and $r.Detail -like 'Not migrated because a required dependency*') {
+			'Fix the dependency listed in the detail (see its own entry on this tab), then re-run option 11 and select this policy again.'
+		}
+		elseif ($r.Status -eq 'Skipped') {
 			'Not supported at the destination as-is. Recreate manually (or adjust the object) if it is still required.'
 		}
 		else {
@@ -5142,6 +6087,74 @@ Function New-MigrationReportHtml {
 	}
 	$noteTable = ConvertTo-ReportTable -Id 'notes-tbl' -Headers @('Severity', 'Object Type', 'Name', 'Message', 'Action', 'Time') -Rows $noteRows -EmptyMessage 'No warnings, automatic adjustments or manual follow-up items were recorded.'
 
+	# ---- Selective Security Policy migrations ------------------------------------------------
+	$selCount = $script:PolicySelections.Count
+	$selHtml = New-Object System.Text.StringBuilder
+	$selPolicyTotal = 0
+	$selDepTotal = 0
+	$selIdx = 0
+	foreach ($sel in $script:PolicySelections) {
+		$selIdx++
+		$deps = $sel.Dependencies
+		$selPolicyTotal += @($sel.Policies).Count
+		# Latest outcome per object for this run
+		$outcome = @{}
+		foreach ($r in @($script:MigrationResults | Where-Object { $_.Run -eq $sel.Run })) {
+			$t = if ($r.ObjectType -like 'Service (*') { 'Service' } else { $r.ObjectType }
+			$outcome["$t|$($r.SourceName)"] = $r
+		}
+
+		$polRows = [System.Collections.Generic.List[string[]]]::new()
+		foreach ($p in $sel.Policies) {
+			$o = $outcome["Security Policy|$($p.Name)"]
+			$statusCell = if ($o) { Get-StatusBadge $o.Status } else { Get-StatusBadge 'Not processed' }
+			$detailCell = if ($o) { & $H $o.Detail } else { '' }
+			$polRows.Add([string[]]@((& $H $p.Domain), "<strong>$(& $H $p.Name)</strong>", (& $H $p.Id), (& $H $p.Category), (& $H $p.Rules), (& $H $p.AtDestination), $statusCell, $detailCell))
+		}
+		$polTable = ConvertTo-ReportTable -Id "sel-pol-$selIdx" -Headers @('Domain', 'Policy', 'ID', 'Category', 'Rules', 'Existed Before Run', 'Outcome', 'Detail') -Rows $polRows
+
+		# One row per unique dependency object (with every parent / policy that needed it)
+		$depRows = [System.Collections.Generic.List[string[]]]::new()
+		foreach ($grp in (@($deps.Edges) | Group-Object { "$($_.ObjectType)|$($_.SourceName)|$($_.SourcePath)" } | Sort-Object { $_.Group[0].ObjectType }, { $_.Group[0].SourceName })) {
+			$e = $grp.Group[0]
+			$parents = (@($grp.Group | ForEach-Object { $_.Parent }) | Select-Object -Unique) -join '; '
+			$requiredBy = (@($grp.Group | ForEach-Object { $_.SelectedPolicy }) | Select-Object -Unique) -join ', '
+			$minDepth = ($grp.Group | Measure-Object -Property Depth -Minimum).Minimum
+			$o = $outcome["$($e.ObjectType)|$($e.SourceName)"]
+			$statusCell = if ($o) { Get-StatusBadge $o.Status } elseif ($e.Kind -like 'System*' -or $e.Kind -eq 'Default') { "<span class=`"badge badge-neutral`">Referenced (system)</span>" } else { Get-StatusBadge 'Not processed' }
+			$depRows.Add([string[]]@((& $H $e.ObjectType), (& $H $e.SourceName), (& $H $e.Kind), (& $H $parents), "$minDepth", (& $H $requiredBy), (& $H $e.ExistsAtDestination), $statusCell))
+			$selDepTotal++
+		}
+		$depTable = ConvertTo-ReportTable -Id "sel-dep-$selIdx" -Headers @('Object Type', 'Source Name', 'Kind', 'Parent / Nested Under', 'Depth', 'Required By', 'Existed Before Run', 'Outcome') -Rows $depRows -EmptyMessage 'The selected policies have no group, service or context profile dependencies.'
+
+		$refRows = [System.Collections.Generic.List[string[]]]::new()
+		foreach ($u in @($deps.Unresolved)) {
+			$refRows.Add([string[]]@((& $H $u.ObjectType), (& $H $u.Reference), (& $H $u.ReferencedBy), (& $H $u.Reason), (& $H $u.RecommendedAction)))
+		}
+		foreach ($x in @($deps.ExcludedSystem)) {
+			$xAction = if ($x.ExistsAtDestination -eq 'Yes') { 'None - the object already exists at the destination.' } else { 'Create the object at the destination (system objects are not migrated), then re-run.' }
+			$refRows.Add([string[]]@((& $H $x.ObjectType), (& $H $x.SourceName), (& $H $x.ReferencedBy), 'System-created object; not migrated.', (& $H $xAction)))
+		}
+		$refTable = ConvertTo-ReportTable -Id "sel-ref-$selIdx" -Headers @('Object Type', 'Reference', 'Referenced By', 'Reason', 'Recommended Action') -Rows $refRows -EmptyMessage 'All references were resolved.'
+
+		$started = if ($sel.Started) { $sel.Started.ToString($fmt) } else { '' }
+		$selMeta = [ordered]@{
+			'Run'               = $sel.Run
+			'Selection Method'  = $sel.Method
+			'Started'           = $started
+			'Policies Selected' = @($sel.Policies).Count
+			'Groups'            = "$($deps.GroupPaths.Count)"
+			'Services'          = "$($deps.ServiceIds.Count) custom, $($deps.SystemServiceIds.Count) system"
+			'Context Profiles'  = "$($deps.ProfileIds.Count)"
+			'Custom Attributes' = "$($deps.Attributes['CUSTOM_URL'].Count + $deps.Attributes['DOMAIN_NAME'].Count)"
+			'Unresolved / System References' = "$(@($deps.Unresolved).Count) / $(@($deps.ExcludedSystem).Count)"
+		}
+		$activeSel = if ($selIdx -eq $selCount) { ' active' } else { '' }
+		[void]$selHtml.Append("<div class=`"assessment-section`"><div class=`"assessment-header`" onclick=`"toggleAssessment('S$selIdx')`"><div><span class=`"assessment-title`">Run $(& $H $sel.Run): $(& $H $sel.Action)</span> <span class=`"assessment-count`">$(@($sel.Policies).Count)</span></div><span class=`"toggle-icon$activeSel`" id=`"icon-S$selIdx`">&#9660;</span></div><div class=`"assessment-content$activeSel`" id=`"content-S$selIdx`">")
+		[void]$selHtml.Append("<div class=`"summary-card`">$(ConvertTo-MetricRows $selMeta)</div>")
+		[void]$selHtml.Append("<h3>Selected Security Policies</h3>$polTable<h3>Dependencies</h3><p class=`"assessment-description`">Every object the selected policies need, including nested groups and services. Objects that already existed at the destination were checked for drift using the current Sync Mode.</p>$depTable<h3>Unresolved &amp; System References</h3>$refTable</div></div>")
+	}
+
 	# ---- Overall outcome banner --------------------------------------------------------------
 	if ($cntFailed -gt 0) {
 		$banner = "<div class=`"alert alert-danger`"><strong>Completed with errors:</strong> $cntFailed object(s) failed to migrate and $cntSkipped were skipped. See the <em>Issues</em> tab for details.</div>"
@@ -5187,11 +6200,17 @@ Function New-MigrationReportHtml {
 	[void]$sb.AppendLine("<li class=`"nav-item`" onclick=`"showTab('drift', this)`">Sync &amp; Drift ($($driftItems.Count))</li>")
 	[void]$sb.AppendLine("<li class=`"nav-item`" onclick=`"showTab('duplicates', this)`">Duplicates ($($dupItems.Count))</li>")
 	[void]$sb.AppendLine("<li class=`"nav-item`" onclick=`"showTab('warnings', this)`">Warnings ($cntWarnings)</li>")
+	if ($selCount -gt 0) {
+		[void]$sb.AppendLine("<li class=`"nav-item`" onclick=`"showTab('policyselection', this)`">Policy Selection ($selPolicyTotal)</li>")
+	}
 	[void]$sb.AppendLine('<li class="nav-item" onclick="showTab(''details'', this)">Run Details</li></ul>')
 	[void]$sb.AppendLine('<div class="content-area">')
 
 	# Overview
 	[void]$sb.AppendLine('<div id="overview" class="tab-content active"><h2>Migration Overview</h2>' + $banner)
+	if ($selCount -gt 0) {
+		[void]$sb.AppendLine("<div class=`"alert alert-info`">This session included <strong>$selCount selective Security Policy migration(s)</strong> covering <strong>$selPolicyTotal</strong> selected polic(ies) and <strong>$selDepTotal</strong> dependency object(s). See the <em>Policy Selection</em> tab for the selection, the dependency tree and the outcome of each object.</div>")
+	}
 	[void]$sb.AppendLine('<div class="summary-grid">' + $statHtml + '</div>')
 	[void]$sb.AppendLine('<div class="chart-row"><div class="summary-card chart-box"><h3>Source NSX Manager</h3>' + (ConvertTo-MetricRows $srcInfo) + '</div><div class="summary-card chart-box"><h3>Destination NSX Manager</h3>' + (ConvertTo-MetricRows $dstInfo) + '</div></div>')
 	[void]$sb.AppendLine('<h3>Results by Object Type</h3>' + $overviewTypeTable)
@@ -5211,6 +6230,11 @@ Function New-MigrationReportHtml {
 
 	# Warnings
 	[void]$sb.AppendLine('<div id="warnings" class="tab-content"><h2>Warnings, Adjustments &amp; Manual Follow-up</h2><p class="assessment-description">Automatic adjustments made to satisfy destination constraints, and items that require manual action after migration.</p>' + $noteTable + '</div>')
+
+	# Policy selection
+	if ($selCount -gt 0) {
+		[void]$sb.AppendLine('<div id="policyselection" class="tab-content"><h2>Selective Security Policy Migration</h2><div class="alert alert-info">Security Policies chosen from menu option 11 (Select). The Migrator resolved every Group (including nested child groups), Service (including nested services), Context Profile and Custom Attribute the policies reference and migrated them first, children before parents. A policy is <strong>Skipped</strong> if one of its dependencies failed. The full dependency list is also written to <code>' + (& $H $PolicyDependencyOutput) + '</code>.</div>' + $selHtml.ToString() + '</div>')
+	}
 
 	# Run details
 	[void]$sb.AppendLine('<div id="details" class="tab-content"><h2>Run Details</h2><div class="chart-row"><div class="summary-card chart-box"><h3>Session</h3>' + (ConvertTo-MetricRows $toolInfo) + '</div></div>')
@@ -5416,7 +6440,7 @@ Function Show-Menu {
 	Write-Host "8:  Copy Services" -ForegroundColor Cyan
 	Write-Host "9:  Copy Profile Attributes" -ForegroundColor Cyan 
 	Write-Host "10: Copy Context Profiles" -ForegroundColor Cyan
-	Write-Host "11: Copy Security Policies and Rules" -ForegroundColor Cyan
+	Write-Host "11: Copy Security Policies and Rules (All or Selected)" -ForegroundColor Cyan
 	Write-Host "12: Copy All" -ForegroundColor Cyan
 
 	Write-Host ""
@@ -5426,20 +6450,21 @@ Function Show-Menu {
 	Write-Host "15: Cleanup Effective IPs" -ForegroundColor Green
 	Write-Host "16: Enable Migrated Rules" -ForegroundColor Green
 	Write-Host "17: Apply Segment Port Tags" -ForegroundColor Green
+	Write-Host "18: Cleanup Migration Tags" -ForegroundColor Green
 
 	Write-Host ""
 	Write-Host "--- Rollback ---" -ForegroundColor Red
-	Write-Host "18: Delete Copied Groups" -ForegroundColor Red
-	Write-Host "19: Delete Copied Services" -ForegroundColor Red
-	Write-Host "20: Delete Copied Context Profiles" -ForegroundColor Red
-	Write-Host "21: Delete Copied Security Policies and Rules" -ForegroundColor Red
-	Write-Host "22: Delete All Copied" -ForegroundColor Red
+	Write-Host "19: Delete Copied Groups" -ForegroundColor Red
+	Write-Host "20: Delete Copied Services" -ForegroundColor Red
+	Write-Host "21: Delete Copied Context Profiles" -ForegroundColor Red
+	Write-Host "22: Delete Copied Security Policies and Rules" -ForegroundColor Red
+	Write-Host "23: Delete All Copied" -ForegroundColor Red
 
 	Write-Host ""
 	Write-Host "--- Other ---" -ForegroundColor Magenta
-	Write-Host "23: Build NSX Domain Map" -ForegroundColor Magenta -NoNewline
+	Write-Host "24: Build NSX Domain Map" -ForegroundColor Magenta -NoNewline
 	Write-Host " [$($domainmap.count) mapped]" -ForegroundColor DarkMagenta
-	Write-Host "24: Set Destination Scope" -ForegroundColor Magenta -NoNewline
+	Write-Host "25: Set Destination Scope" -ForegroundColor Magenta -NoNewline
 	Switch ($script:DestMode) {
 		'vpc' { Write-Host " [$DestinationOrg/$DestinationProject/$DestinationVpc]" -ForegroundColor DarkMagenta }
 		'project' { Write-Host " [$DestinationOrg/$DestinationProject]" -ForegroundColor DarkMagenta }
@@ -5508,9 +6533,33 @@ Do {
 			Complete-MigrationAction
 		}
 		'11' {
-			Start-MigrationAction -Name 'Copy Security Policies and Rules'
-			Invoke-CopySecurityPolicies
-			Complete-MigrationAction
+			if ($SecurityPolicyNames -or $SecurityPolicyFile) {
+				$copyMode = 'S'
+				Write-Host "Security Policy list supplied via parameter - using selective migration." -ForegroundColor Cyan
+			}
+			else {
+				$copyMode = "$(Read-Host 'Copy (A)ll Security Policies, or (S)elect specific policies (their dependencies are migrated automatically)? [A/S] (default A)')".Trim()
+			}
+			if ($copyMode -match '^[Ss]') {
+				Add-Content -Path $LogFileOutput -Value $("[" + (Get-Date) + "] [PolicySelect] Selective Security Policy migration requested.")
+				$policySelection = Select-SecurityPolicies
+				if ($policySelection) {
+					$policyDeps = Resolve-PolicyDependencies -Policies $policySelection.Policies
+					if (Show-PolicyDependencyPreview -Selection $policySelection -Dependencies $policyDeps) {
+						Start-MigrationAction -Name "Copy Selected Security Policies ($(@($policySelection.Policies).Count))"
+						Invoke-CopySelectedSecurityPolicies -Selection $policySelection -Dependencies $policyDeps
+						Complete-MigrationAction
+					}
+					else {
+						Write-Host "Selective migration cancelled. No changes were made." -ForegroundColor Yellow
+					}
+				}
+			}
+			else {
+				Start-MigrationAction -Name 'Copy Security Policies and Rules'
+				Invoke-CopySecurityPolicies
+				Complete-MigrationAction
+			}
 		}
 		'12' {
 			Start-MigrationAction -Name 'Copy All'
@@ -5539,24 +6588,29 @@ Do {
 			Invoke-ApplySegmentPortTags
 		}
 		'18' {
-			Invoke-DeleteCopiedResources -ResourceType "Group"
+			Start-MigrationAction -Name 'Cleanup Migration Tags'
+			Invoke-CleanupMigrationTags
+			Complete-MigrationAction
 		}
 		'19' {
-			Invoke-DeleteCopiedResources -ResourceType "Service"
+			Invoke-DeleteCopiedResources -ResourceType "Group"
 		}
 		'20' {
-			Invoke-DeleteCopiedResources -ResourceType "PolicyContextProfile"
+			Invoke-DeleteCopiedResources -ResourceType "Service"
 		}
 		'21' {
-			Invoke-DeleteCopiedResources -ResourceType "SecurityPolicy"
+			Invoke-DeleteCopiedResources -ResourceType "PolicyContextProfile"
 		}
 		'22' {
-			Invoke-DeleteCopiedResources -ResourceType "*"
+			Invoke-DeleteCopiedResources -ResourceType "SecurityPolicy"
 		}
 		'23' {
-			Invoke-BuildDomainMap
+			Invoke-DeleteCopiedResources -ResourceType "*"
 		}
 		'24' {
+			Invoke-BuildDomainMap
+		}
+		'25' {
 			Invoke-SetDestinationScope
 		}
 	}
